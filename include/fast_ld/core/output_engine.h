@@ -146,10 +146,12 @@ public:
 		parent_dir_ = ::fast_io::dir_file{parent_sv, ::fast_io::open_mode::follow};
 		target_filename_.assign(::fast_io::containers::basic_string_view<char>{fname_sv.data(), fname_sv.size()});
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__APPLE__)
 		// Fast incremental-build path (warm-page-cache in-place update): reuse existing owned regular file's warm page-cache
 		// blocks via `MAP_SHARED` in-place (`O_RDWR | O_NOFOLLOW` automatically fails with `ETXTBSY` if running,
 		// `ENOENT` if new, or `ELOOP` if symlink, cleanly falling back to sibling `.tmp` + `renameat`!).
+		// Disabled on macOS (`__APPLE__`) because XNU caches ad-hoc `cs_blob` code-signing state per vnode/inode and
+		// sends `SIGKILL` (`exit 137`) if a previously executed Mach-O binary is overwritten in-place without a fresh inode!
 		if (exact_bytes != 0u)
 		{
 #if defined(__cpp_exceptions)
@@ -362,6 +364,7 @@ public:
 		target_filename_.assign(::fast_io::containers::basic_string_view<char>{fname_sv.data(), fname_sv.size()});
 		::fast_io::perms const pm{compute_perms(executable)};
 
+#if !defined(__APPLE__)
 #if defined(__cpp_exceptions)
 		try
 #endif
@@ -382,6 +385,7 @@ public:
 		catch (::fast_io::error)
 		{
 		}
+#endif
 #endif
 
 		if (!reused_existing_)

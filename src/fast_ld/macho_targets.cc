@@ -37,6 +37,16 @@ void append_uleb(fld_vec<::std::byte> &buf, ::std::uint64_t v)
 	}
 }
 
+void append_sleb(fld_vec<::std::byte> &buf, ::std::int64_t v)
+{
+	::std::byte tmp[10];
+	::std::size_t const n{encode_sleb128(tmp, v)};
+	for (::std::size_t i{}; i != n; ++i)
+	{
+		buf.push_back(tmp[i]);
+	}
+}
+
 [[nodiscard]] ::std::uint32_t parse_macos_ver_triplet(::std::string_view sv) noexcept
 {
 	::std::uint32_t parts[3]{14u, 0u, 0u};
@@ -206,6 +216,7 @@ struct macho_global_payload
 	::std::atomic<bool> referenced{false};
 	::std::atomic<bool> needs_got{false};
 	::std::atomic<bool> needs_stub{false};
+	::std::atomic<bool> has_data_bind{false};
 	::std::atomic<::std::uint64_t> common_size{0ULL};
 
 	macho_sym_tier origin{macho_sym_tier::undefined};
@@ -409,16 +420,36 @@ using macho_sym_slot_t = typename macho_symtab_t::slot_type;
 	return true;
 }
 
-/// @brief Parses an Apple Text-Based Dylib Stub (`.tbd` v3 / v4 YAML: `install-name:` + `symbols: [ _printf, _exit, ... ]`)!
+/// @brief Parses an Apple Text-Based Dylib Stub (`.tbd` v3 / v4 YAML: `install-name:` + `symbols:` / `weak-symbols:`),
+///        preserving the primary umbrella `install-name:` across multi-document `--- !tapi-tbd` re-exports (`libSystem.tbd`, `libc++.tbd`)
+///        and filtering `targets:` blocks by architecture!
 void parse_macho_tbd(
 	::std::string_view text,
 	::std::string_view fallback_path,
 	::std::uint32_t priority,
+	macho_arch_kind desired_arch,
 	::fast_ld::core::concurrent_bump_arena &arena,
 	macho_dylib_file &out_dylib)
 {
 	out_dylib.priority_order = priority;
 	out_dylib.install_name = fallback_path;
+
+	bool has_install_name{};
+	bool target_arch_match{true};
+	bool in_targets{};
+	bool in_syms{};
+
+	auto line_matches_arch = [&](::std::string_view sv) noexcept -> bool {
+		if (desired_arch == macho_arch_kind::arm64)
+		{
+			return sv.find("arm64") != ::std::string_view::npos;
+		}
+		if (desired_arch == macho_arch_kind::x86_64)
+		{
+			return sv.find("x86_64") != ::std::string_view::npos;
+		}
+		return true;
+	};
 
 	::std::size_t pos{};
 	while (pos < text.size())
@@ -436,54 +467,130 @@ void parse_macho_tbd(
 		{
 			line.remove_suffix(1u);
 		}
+		if (line.empty() || line.front() == '#')
+		{
+			continue;
+		}
+		if (line.starts_with("---") || line.starts_with("..."))
+		{
+			target_arch_match = true;
+			in_targets = false;
+			in_syms = false;
+			continue;
+		}
+
+		if (in_targets)
+		{
+			if (line_matches_arch(line))
+			{
+				target_arch_match = true;
+			}
+			if (line.find(']') != ::std::string_view::npos)
+			{
+				in_targets = false;
+			}
+			continue;
+		}
 
 		if (line.starts_with("install-name:"))
 		{
-			::std::string_view v{line.substr(13u)};
-			while (!v.empty() && (v.front() == ' ' || v.front() == '\'' || v.front() == '"'))
+			in_syms = false;
+			if (!has_install_name)
 			{
-				v.remove_prefix(1u);
+				::std::string_view v{line.substr(13u)};
+				while (!v.empty() && (v.front() == ' ' || v.front() == '\'' || v.front() == '"'))
+				{
+					v.remove_prefix(1u);
+				}
+				while (!v.empty() && (v.back() == ' ' || v.back() == '\'' || v.back() == '"'))
+				{
+					v.remove_suffix(1u);
+				}
+				if (!v.empty())
+				{
+					out_dylib.install_name = arena.intern_string(v);
+					has_install_name = true;
+				}
 			}
-			while (!v.empty() && (v.back() == ' ' || v.back() == '\'' || v.back() == '"'))
-			{
-				v.remove_suffix(1u);
-			}
-			if (!v.empty())
-			{
-				out_dylib.install_name = arena.intern_string(v);
-			}
+			continue;
 		}
-		else if (line.starts_with("symbols:") || line.find('_') != ::std::string_view::npos)
+
+		if (line.starts_with("targets:") || line.starts_with("- targets:"))
 		{
-			// Extract comma/bracket/whitespace-delimited `_symbol` tokens inside `symbols: [ ... ]` or continuation lines!
-			if (line.starts_with("archs:") || line.starts_with("platform:") || line.starts_with("uuids:") ||
-				line.starts_with("targets:") || line.starts_with("current-version:"))
+			in_syms = false;
+			if (desired_arch == macho_arch_kind::auto_detect)
 			{
-				continue;
+				target_arch_match = true;
 			}
-			if (line.starts_with("symbols:"))
+			else if (line.find('[') != ::std::string_view::npos)
 			{
-				line.remove_prefix(8u);
+				target_arch_match = line_matches_arch(line);
 			}
-			::std::size_t k{};
-			while (k < line.size())
+			else
 			{
-				while (k < line.size() && (line[k] == ' ' || line[k] == '\t' || line[k] == '[' ||
-										   line[k] == ']' || line[k] == ',' || line[k] == '\'' || line[k] == '"'))
+				target_arch_match = false;
+			}
+			in_targets = (line.find(']') == ::std::string_view::npos);
+			continue;
+		}
+
+		if (line.starts_with("archs:") || line.starts_with("- archs:"))
+		{
+			in_syms = false;
+			if (desired_arch != macho_arch_kind::auto_detect && line.find('[') != ::std::string_view::npos)
+			{
+				target_arch_match = line_matches_arch(line);
+			}
+			continue;
+		}
+
+		if (line.starts_with("symbols:"))
+		{
+			in_syms = true;
+			line.remove_prefix(8u);
+		}
+		else if (line.starts_with("weak-symbols:"))
+		{
+			in_syms = true;
+			line.remove_prefix(13u);
+		}
+		else if (in_syms && line.front() != '\'' && line.front() != '"' && line.front() != '[' &&
+				 line.find(':') != ::std::string_view::npos)
+		{
+			in_syms = false;
+			continue;
+		}
+
+		if (in_syms)
+		{
+			bool const closes_bracket{line.find(']') != ::std::string_view::npos};
+			if (target_arch_match)
+			{
+				::std::size_t k{};
+				while (k < line.size())
 				{
-					++k;
+					while (k < line.size() && (line[k] == ' ' || line[k] == '\t' || line[k] == '[' ||
+											   line[k] == ']' || line[k] == ',' || line[k] == '\'' || line[k] == '"'))
+					{
+						++k;
+					}
+					::std::size_t const beg{k};
+					while (k < line.size() && line[k] != ' ' && line[k] != '\t' && line[k] != '[' &&
+						   line[k] != ']' && line[k] != ',' && line[k] != '\'' && line[k] != '"')
+					{
+						++k;
+					}
+					::std::string_view const tok{line.substr(beg, k - beg)};
+					if (!tok.empty() && (tok[0] == '_' || tok == "dyld_stub_binder"))
+					{
+						// `text` points directly into `owned_files` mmap buffer for the entire link (zero arena copy!).
+						out_dylib.exports.push_back(tok);
+					}
 				}
-				::std::size_t const beg{k};
-				while (k < line.size() && line[k] != ' ' && line[k] != '\t' && line[k] != '[' &&
-					   line[k] != ']' && line[k] != ',' && line[k] != '\'' && line[k] != '"')
-				{
-					++k;
-				}
-				::std::string_view const tok{line.substr(beg, k - beg)};
-				if (!tok.empty() && tok[0] == '_')
-				{
-					out_dylib.exports.push_back(arena.intern_string(tok));
-				}
+			}
+			if (closes_bracket)
+			{
+				in_syms = false;
 			}
 		}
 	}
@@ -595,7 +702,7 @@ void write_adhoc_codesign_parallel(
 	::fast_ld::core::write_be<::std::uint32_t>(cd + 0u, 0xFADE0C02u);
 	::fast_ld::core::write_be<::std::uint32_t>(cd + 4u, cd_len);
 	::fast_ld::core::write_be<::std::uint32_t>(cd + 8u, 0x00020400u);
-	::fast_ld::core::write_be<::std::uint32_t>(cd + 12u, 0x00000002u); // CS_ADHOC
+	::fast_ld::core::write_be<::std::uint32_t>(cd + 12u, 0x00020002u); // CS_ADHOC | CS_LINKER_SIGNED
 	::fast_ld::core::write_be<::std::uint32_t>(cd + 16u, hash_off);
 	::fast_ld::core::write_be<::std::uint32_t>(cd + 20u, ident_off);
 	::fast_ld::core::write_be<::std::uint32_t>(cd + 24u, 0u); // nSpecialSlots = 0
@@ -914,7 +1021,7 @@ errc link_macho_invocation(
 		{
 			macho_dylib_file dy{};
 			dy.dylib_id = static_cast<::std::uint32_t>(dylibs.size());
-			parse_macho_tbd(::std::string_view{reinterpret_cast<char const *>(ptr), sz}, disp, next_prio++, arena, dy);
+			parse_macho_tbd(::std::string_view{reinterpret_cast<char const *>(ptr), sz}, disp, next_prio++, cfg.arch, arena, dy);
 			dylibs.push_back(::std::move(dy));
 			return true;
 		}
@@ -1142,15 +1249,15 @@ errc link_macho_invocation(
 		}
 	}
 
-	// Build Concurrent Symbol Table!
-	::std::size_t est_syms{512u};
+	// Build L2-Resident Concurrent Symbol Table sized strictly to `.o`/`.a`/bitcode symbols (zero `.tbd` bloat!)
+	::std::size_t est_syms{512u + cfg.force_undefined.size() + (bitcodes.empty() ? 0u : 512u)};
 	for (auto const &o : objects)
 	{
 		est_syms += o.symbols.size();
 	}
-	for (auto const &d : dylibs)
+	for (auto const &bm : bitcodes)
 	{
-		est_syms += d.exports.size();
+		est_syms += bm.symbols.size();
 	}
 	macho_symtab_t symtab{est_syms};
 
@@ -1240,16 +1347,42 @@ errc link_macho_invocation(
 			}
 		}
 	}
-	for (::std::uint32_t di{}; di != dylibs.size(); ++di)
-	{
-		for (::std::string_view ex : dylibs[di].exports)
+	auto match_dylib_exports = [&]() noexcept {
+		for (::std::uint32_t di{}; di != dylibs.size(); ++di)
 		{
-			auto *slot{symtab.get_or_insert(ex, [](auto &) noexcept {})};
-			try_claim(slot->payload, make_rank(macho_sym_tier::dylib_import, dylibs[di].priority_order, di));
+			auto const &exs{dylibs[di].exports};
+			::std::uint32_t const prio{dylibs[di].priority_order};
+			if (exs.size() >= 2048u && pool.thread_count() > 1u)
+			{
+				pool.parallel_for_chunks(
+					exs.size(),
+					[&](::std::size_t b, ::std::size_t e, ::std::size_t) noexcept {
+						for (::std::size_t k{b}; k != e; ++k)
+						{
+							if (auto *slot{symtab.find(exs[k])}; slot != nullptr)
+							{
+								try_claim(slot->payload, make_rank(macho_sym_tier::dylib_import, prio, di));
+							}
+						}
+					},
+					512u);
+			}
+			else
+			{
+				for (::std::string_view ex : exs)
+				{
+					if (auto *slot{symtab.find(ex)}; slot != nullptr)
+					{
+						try_claim(slot->payload, make_rank(macho_sym_tier::dylib_import, prio, di));
+					}
+				}
+			}
 		}
-	}
+	};
+	match_dylib_exports();
 
 	// Lazy `.a` archive extraction loop!
+	bool any_archive_extracted{};
 	for (;;)
 	{
 		bool extracted{};
@@ -1284,13 +1417,16 @@ errc link_macho_invocation(
 				obj.alive.store(true, ::std::memory_order_relaxed);
 				register_macho_obj(obj);
 				extracted = true;
+				any_archive_extracted = true;
 			}
 		}
 		if (!extracted)
 		{
 			break;
 		}
+		match_dylib_exports();
 	}
+	(void)any_archive_extracted;
 
 	// Native ThinLTO / Full LTO Compilation for Mach-O!
 	fld_vec<::fast_ld::lto::bitcode_module_info> active_bcs{};
@@ -1359,16 +1495,6 @@ errc link_macho_invocation(
 				s.payload.best_rank.store(static_cast<::std::uint64_t>(macho_sym_tier::undefined) << 56u, ::std::memory_order_relaxed);
 			}
 		});
-		for (::std::uint32_t di{}; di != dylibs.size(); ++di)
-		{
-			for (::std::string_view ex : dylibs[di].exports)
-			{
-				if (auto *slot{symtab.find(ex)}; slot != nullptr)
-				{
-					try_claim(slot->payload, make_rank(macho_sym_tier::dylib_import, dylibs[di].priority_order, di));
-				}
-			}
-		}
 		::std::size_t const base_n{objects.size()};
 		for (::std::size_t li{}; li != lto_objs.size(); ++li)
 		{
@@ -1388,6 +1514,47 @@ errc link_macho_invocation(
 		for (::std::size_t i{base_n}; i < objects.size(); ++i)
 		{
 			register_macho_obj(objects[i]);
+		}
+		match_dylib_exports();
+		for (;;)
+		{
+			bool lto_extracted{};
+			for (auto &obj : objects)
+			{
+				if (obj.alive.load(::std::memory_order_relaxed))
+				{
+					continue;
+				}
+				bool needed{};
+				for (auto const &sy : obj.symbols)
+				{
+					if ((sy.n_type & N_EXT_V) == 0u || ((sy.n_type & N_TYPE_MASK_V) == N_UNDF_V && sy.n_value == 0u))
+					{
+						continue;
+					}
+					if (auto *slot{symtab.find(sy.name)};
+						slot != nullptr && slot->payload.referenced.load(::std::memory_order_relaxed))
+					{
+						macho_sym_tier const ct{static_cast<macho_sym_tier>(slot->payload.best_rank.load(::std::memory_order_relaxed) >> 56u)};
+						if (ct == macho_sym_tier::undefined)
+						{
+							needed = true;
+							break;
+						}
+					}
+				}
+				if (needed)
+				{
+					obj.alive.store(true, ::std::memory_order_relaxed);
+					register_macho_obj(obj);
+					lto_extracted = true;
+				}
+			}
+			if (!lto_extracted)
+			{
+				break;
+			}
+			match_dylib_exports();
 		}
 	}
 
@@ -1896,6 +2063,18 @@ errc link_macho_invocation(
 		{
 			macho_sec_chunk *sc{wq[head]};
 			auto &obj{objects[sc->file_id]};
+			if (sc->segname == "__TEXT" && sc->sectname == "__text")
+			{
+				// Keep exception LSDA (`__gcc_except_tab` / `__eh_frame`) alive when `__text` in `obj` is live!
+				for (::std::size_t esi{1u}; esi < obj.sections.size(); ++esi)
+				{
+					auto &esc{obj.sections[esi]};
+					if (esc.alive && (esc.sectname == "__gcc_except_tab" || esc.sectname == "__eh_frame"))
+					{
+						enqueue_chunk(__builtin_addressof(esc));
+					}
+				}
+			}
 			for (auto const &rel : sc->relocs)
 			{
 				if (cfg.arch == macho_arch_kind::arm64 && rel.type() == 10u)
@@ -1951,7 +2130,7 @@ errc link_macho_invocation(
 			break;
 		}
 	}
-	if (fallback_libsystem_id == 0xFFFFFFFFu && !cfg.no_system_dylib && cfg.output_kind == macho_output_kind::mh_execute)
+	if (fallback_libsystem_id == 0xFFFFFFFFu && !cfg.no_system_dylib && cfg.output_kind != macho_output_kind::mh_object)
 	{
 		macho_dylib_file sys_dy{};
 		sys_dy.dylib_id = static_cast<::std::uint32_t>(dylibs.size());
@@ -2051,6 +2230,177 @@ errc link_macho_invocation(
 						got_syms.push_back(slot);
 					}
 				}
+				else if (rtype == 0u /* UNSIGNED */ && rel.length_log2() == 3u && !rel.pcrel() &&
+						 sc.segname != "__TEXT" &&
+						 (pl.origin == macho_sym_tier::dylib_import || pl.origin == macho_sym_tier::undefined))
+				{
+					pl.has_data_bind.store(true, ::std::memory_order_relaxed);
+				}
+			}
+		}
+	}
+
+	// Scan `__LD,__compact_unwind` records across alive objects to register personality GOT slots (`___gxx_personality_v0`),
+	// count live unwind records & LSDAs, and prepare exact single-pass `__TEXT,__unwind_info` synthesis!
+	struct compact_unwind_raw_rec
+	{
+		::std::uint32_t file_id{};
+		::std::uint32_t cu_sec_idx{};
+		::std::uint32_t rec_off{};
+		::std::uint32_t range_len{};
+		::std::uint32_t encoding{};
+		::std::int32_t func_rel_idx{-1};
+		::std::int32_t pers_rel_idx{-1};
+		::std::int32_t lsda_rel_idx{-1};
+		::std::uint8_t pers_index_1based{};
+		bool has_lsda{};
+	};
+	fld_vec<compact_unwind_raw_rec> cu_raw_records{};
+	fld_vec<macho_sym_slot_t *> cu_personalities{};
+
+	for (auto const &obj : objects)
+	{
+		if (!obj.alive.load(::std::memory_order_relaxed))
+		{
+			continue;
+		}
+		for (::std::size_t si{1u}; si < obj.sections.size(); ++si)
+		{
+			auto const &sc{obj.sections[si]};
+			if (sc.sectname != "__compact_unwind" || sc.data == nullptr || sc.size < 32u)
+			{
+				continue;
+			}
+			::std::size_t const nrecs{static_cast<::std::size_t>(sc.size / 32ULL)};
+			fld_vec<::std::int32_t> f_rel(nrecs, -1);
+			fld_vec<::std::int32_t> p_rel(nrecs, -1);
+			fld_vec<::std::int32_t> l_rel(nrecs, -1);
+			for (::std::size_t ri{}; ri != sc.relocs.size(); ++ri)
+			{
+				auto const &rel{sc.relocs[ri]};
+				if (cfg.arch == macho_arch_kind::arm64 && rel.type() == 10u)
+				{
+					continue;
+				}
+				::std::uint32_t const roff{static_cast<::std::uint32_t>(rel.r_address)};
+				::std::size_t const r_idx{roff >> 5u};
+				if (r_idx >= nrecs)
+				{
+					continue;
+				}
+				unsigned const fld_off{roff & 31u};
+				if (fld_off == 0u)
+				{
+					f_rel[r_idx] = static_cast<::std::int32_t>(ri);
+				}
+				else if (fld_off == 16u)
+				{
+					p_rel[r_idx] = static_cast<::std::int32_t>(ri);
+				}
+				else if (fld_off == 24u)
+				{
+					l_rel[r_idx] = static_cast<::std::int32_t>(ri);
+				}
+			}
+
+			for (::std::size_t r_idx{}; r_idx != nrecs; ++r_idx)
+			{
+				::std::uint32_t const rec_off{static_cast<::std::uint32_t>(r_idx * 32u)};
+				::std::uint32_t const rlen{::fast_ld::core::read_le<::std::uint32_t>(sc.data + rec_off + 8u)};
+				if (rlen == 0u || f_rel[r_idx] < 0)
+				{
+					continue;
+				}
+				// Verify the target function's section survived `-dead_strip` (and did not lose weak coalescing if external):
+				auto const &frel{sc.relocs[static_cast<::std::size_t>(f_rel[r_idx])]};
+				bool func_alive{};
+				if (frel.is_extern())
+				{
+					::std::uint32_t const snum{frel.symnum()};
+					if (snum < obj.symbols.size())
+					{
+						auto const &sy{obj.symbols[snum]};
+						if (sy.n_sect > 0u && sy.n_sect < obj.sections.size() && obj.sections[sy.n_sect].alive)
+						{
+							func_alive = true;
+						}
+					}
+				}
+				else
+				{
+					::std::uint32_t const tsec{frel.symnum()};
+					if (tsec > 0u && tsec < obj.sections.size() && obj.sections[tsec].alive)
+					{
+						func_alive = true;
+					}
+				}
+				if (!func_alive)
+				{
+					continue;
+				}
+
+				compact_unwind_raw_rec crec{};
+				crec.file_id = obj.file_id;
+				crec.cu_sec_idx = static_cast<::std::uint32_t>(si);
+				crec.rec_off = rec_off;
+				crec.range_len = rlen;
+				crec.encoding = ::fast_ld::core::read_le<::std::uint32_t>(sc.data + rec_off + 12u);
+				crec.func_rel_idx = f_rel[r_idx];
+				crec.pers_rel_idx = p_rel[r_idx];
+				crec.lsda_rel_idx = l_rel[r_idx];
+				crec.has_lsda = (l_rel[r_idx] >= 0) ||
+								(::fast_ld::core::read_le<::std::uint64_t>(sc.data + rec_off + 24u) != 0ULL);
+
+				if (p_rel[r_idx] >= 0)
+				{
+					auto const &prel{sc.relocs[static_cast<::std::size_t>(p_rel[r_idx])]};
+					if (prel.is_extern() && prel.symnum() < obj.symbols.size() &&
+						obj.symbols[prel.symnum()].global_slot != nullptr)
+					{
+						auto *pslot{static_cast<macho_sym_slot_t *>(obj.symbols[prel.symnum()].global_slot)};
+						auto &ppl{pslot->payload};
+						if (ppl.origin == macho_sym_tier::undefined && !cfg.allow_undefined_dynamic_lookup)
+						{
+							if (pslot->name().starts_with("_") && fallback_libsystem_id != 0xFFFFFFFFu &&
+								dylibs[fallback_libsystem_id].exports.empty())
+							{
+								ppl.origin = macho_sym_tier::dylib_import;
+								ppl.file_id = fallback_libsystem_id;
+							}
+							else
+							{
+								diag.code = errc::undefined_symbol;
+								diag.message = ::fast_io::concat_fast_io(
+									"ld64.fld: undefined personality symbol: ", pslot->name(), " (referenced by ", obj.display_path, ")");
+								return diag.code;
+							}
+						}
+						if (ppl.origin == macho_sym_tier::dylib_import && ppl.file_id < dylibs.size())
+						{
+							dylibs[ppl.file_id].is_needed.store(true, ::std::memory_order_relaxed);
+						}
+						if (!ppl.needs_got.exchange(true, ::std::memory_order_relaxed))
+						{
+							got_syms.push_back(pslot);
+						}
+						::std::uint8_t pidx{};
+						for (::std::size_t pi{}; pi != cu_personalities.size(); ++pi)
+						{
+							if (cu_personalities[pi] == pslot)
+							{
+								pidx = static_cast<::std::uint8_t>(pi + 1u);
+								break;
+							}
+						}
+						if (pidx == 0u && cu_personalities.size() < 3u)
+						{
+							cu_personalities.push_back(pslot);
+							pidx = static_cast<::std::uint8_t>(cu_personalities.size());
+						}
+						crec.pers_index_1based = pidx;
+					}
+				}
+				cu_raw_records.push_back(crec);
 			}
 		}
 	}
@@ -2066,7 +2416,7 @@ errc link_macho_invocation(
 		stub_syms[i]->payload.stub_idx = i;
 	}
 
-	// Determine needed dylibs & assign 1-based `out_ordinal`:
+	// Determine needed dylibs & assign 1-based `out_ordinal` (`dyld4` requires >=1 `LC_LOAD_DYLIB` on every `MH_EXECUTE`/`MH_DYLIB`/`MH_BUNDLE`!):
 	fld_vec<macho_dylib_file *> needed_dylibs{};
 	for (auto &dy : dylibs)
 	{
@@ -2075,6 +2425,13 @@ errc link_macho_invocation(
 			dy.out_ordinal = static_cast<::std::uint32_t>(needed_dylibs.size() + 1u);
 			needed_dylibs.push_back(__builtin_addressof(dy));
 		}
+	}
+	if (needed_dylibs.empty() && !cfg.no_system_dylib && fallback_libsystem_id < dylibs.size())
+	{
+		auto &sdy{dylibs[fallback_libsystem_id]};
+		sdy.is_needed.store(true, ::std::memory_order_relaxed);
+		sdy.out_ordinal = 1u;
+		needed_dylibs.push_back(__builtin_addressof(sdy));
 	}
 
 	// ========================================================================
@@ -2184,6 +2541,36 @@ errc link_macho_invocation(
 		ss.size = stub_syms.size() * stub_entry_sz;
 		stubs_idx_in_text = static_cast<::std::uint32_t>(text_secs.size());
 		text_secs.push_back(::std::move(ss));
+	}
+
+	::std::uint32_t unwind_idx_in_text{0xFFFFFFFFu};
+	if (!cu_raw_records.empty())
+	{
+		::std::size_t const n_cu{cu_raw_records.size()};
+		::std::size_t n_lsda{};
+		for (auto const &cr : cu_raw_records)
+		{
+			if (cr.has_lsda)
+			{
+				++n_lsda;
+			}
+		}
+		::std::size_t const n_pages{(n_cu + 510u) / 511u};
+		::std::size_t const hdr_and_pers{28u + cu_personalities.size() * 4u};
+		::std::size_t const idx_and_lsda{hdr_and_pers + (n_pages + 1u) * 12u + n_lsda * 8u};
+		::std::size_t const pages_off{::fast_ld::core::align_up(idx_and_lsda, 4u)};
+		::std::size_t const last_page_entries{n_cu - (n_pages - 1u) * 511u};
+		::std::size_t const unwind_total_sz{pages_off + (n_pages - 1u) * 4096u + (8u + last_page_entries * 8u)};
+
+		macho_out_sec us{};
+		us.segname = "__TEXT";
+		us.sectname = "__unwind_info";
+		us.align_p2 = 2u;
+		us.flags = S_REGULAR_V;
+		us.is_synth = true;
+		us.size = unwind_total_sz;
+		unwind_idx_in_text = static_cast<::std::uint32_t>(text_secs.size());
+		text_secs.push_back(::std::move(us));
 	}
 
 	// Add `__DATA,__got` (at start of `__DATA` so `LC_DYLD_INFO_ONLY` bind opcodes target segment index `data_seg_idx`, offset `0`!)
@@ -2460,8 +2847,16 @@ errc link_macho_invocation(
 	// ========================================================================
 	::std::uint8_t const data_seg_ordinal{static_cast<::std::uint8_t>(has_pagezero ? 2u : 1u)};
 
-	// 1. Collect ASLR Rebase offsets inside `__DATA` (8-byte absolute `UNSIGNED` pointers & local GOT slots!)
+	// 1. Collect ASLR Rebase offsets & external `__DATA` pointer Bind records (`UNSIGNED` 8-byte pointers & local GOT slots!)
+	struct macho_data_bind_rec
+	{
+		macho_sym_slot_t *slot{};
+		::std::uint64_t data_offset{};
+		::std::int64_t addend{};
+	};
 	fld_vec<::std::uint64_t> rebase_offsets_in_data{};
+	fld_vec<macho_data_bind_rec> data_binds{};
+
 	for (::std::size_t gi{}; gi != got_syms.size(); ++gi)
 	{
 		auto const &pl{got_syms[gi]->payload};
@@ -2478,13 +2873,60 @@ errc link_macho_invocation(
 		}
 		for (macho_sec_chunk const *sc : os.chunks)
 		{
+			auto const &obj{objects[sc->file_id]};
+			::std::int64_t pending_add{};
+			bool prev_sub{};
 			for (auto const &rel : sc->relocs)
 			{
-				if (rel.type() == 0u /* UNSIGNED */ && rel.length_log2() == 3u /* 8-byte */ && !rel.pcrel())
+				unsigned const rtype{rel.type()};
+				if (cfg.arch == macho_arch_kind::arm64 && rtype == 10u /* ARM64_RELOC_ADDEND */)
 				{
-					// Verify previous reloc wasn't `SUBTRACTOR`:
-					rebase_offsets_in_data.push_back((sc->out_va - data_seg_vmaddr) + static_cast<::std::uint32_t>(rel.r_address));
+					::std::uint32_t const raw24{rel.symnum()};
+					pending_add = (raw24 & 0x800000u) != 0u
+									  ? static_cast<::std::int64_t>(static_cast<::std::int32_t>(raw24 | 0xFF000000u))
+									  : static_cast<::std::int64_t>(raw24);
+					continue;
 				}
+				if ((cfg.arch == macho_arch_kind::x86_64 && rtype == 5u) ||
+					(cfg.arch == macho_arch_kind::arm64 && rtype == 1u))
+				{
+					prev_sub = true;
+					continue;
+				}
+				if (!prev_sub && rtype == 0u /* UNSIGNED */ && rel.length_log2() == 3u /* 8-byte */ && !rel.pcrel())
+				{
+					::std::uint32_t const roff{static_cast<::std::uint32_t>(rel.r_address)};
+					::std::uint64_t const doff{(sc->out_va - data_seg_vmaddr) + roff};
+					macho_sym_slot_t *ext_bind_slot{};
+					if (rel.is_extern())
+					{
+						::std::uint32_t const snum{rel.symnum()};
+						if (snum < obj.symbols.size() && obj.symbols[snum].global_slot != nullptr)
+						{
+							auto *sl{static_cast<macho_sym_slot_t *>(obj.symbols[snum].global_slot)};
+							if (sl->payload.origin == macho_sym_tier::dylib_import ||
+								sl->payload.origin == macho_sym_tier::undefined)
+							{
+								ext_bind_slot = sl;
+							}
+						}
+					}
+					if (ext_bind_slot != nullptr)
+					{
+						::std::int64_t imp_add{pending_add};
+						if (sc->data != nullptr && static_cast<::std::uint64_t>(roff) + 8ULL <= sc->size)
+						{
+							imp_add += ::fast_ld::core::read_le<::std::int64_t>(sc->data + roff);
+						}
+						data_binds.push_back(macho_data_bind_rec{ext_bind_slot, doff, imp_add});
+					}
+					else
+					{
+						rebase_offsets_in_data.push_back(doff);
+					}
+				}
+				pending_add = 0;
+				prev_sub = false;
 			}
 		}
 	}
@@ -2497,11 +2939,28 @@ errc link_macho_invocation(
 	if (!rebase_offsets_in_data.empty() && has_data_seg)
 	{
 		rebase_opcodes.push_back(::std::byte{0x11u}); // REBASE_OPCODE_SET_TYPE_IMM | REBASE_TYPE_POINTER (1)
-		for (::std::uint64_t roff : rebase_offsets_in_data)
+		::std::size_t r_idx{};
+		while (r_idx < rebase_offsets_in_data.size())
 		{
+			::std::uint64_t const start_off{rebase_offsets_in_data[r_idx]};
+			::std::size_t run{1u};
+			while (r_idx + run < rebase_offsets_in_data.size() &&
+				   rebase_offsets_in_data[r_idx + run] == start_off + run * 8ULL)
+			{
+				++run;
+			}
 			rebase_opcodes.push_back(static_cast<::std::byte>(0x20u | data_seg_ordinal)); // SET_SEGMENT_AND_OFFSET_ULEB
-			append_uleb(rebase_opcodes, roff);
-			rebase_opcodes.push_back(::std::byte{0x51u}); // DO_REBASE_IMM_TIMES(1)
+			append_uleb(rebase_opcodes, start_off);
+			if (run <= 15u)
+			{
+				rebase_opcodes.push_back(static_cast<::std::byte>(0x50u | run)); // DO_REBASE_IMM_TIMES(run)
+			}
+			else
+			{
+				rebase_opcodes.push_back(::std::byte{0x60u}); // DO_REBASE_ULEB_TIMES
+				append_uleb(rebase_opcodes, run);
+			}
+			r_idx += run;
 		}
 		rebase_opcodes.push_back(::std::byte{0x00u}); // REBASE_OPCODE_DONE
 		while ((rebase_opcodes.size() & 7u) != 0u)
@@ -2510,16 +2969,11 @@ errc link_macho_invocation(
 		}
 	}
 
-	// 2. Build `bind` opcodes for imported `__DATA,__got` entries!
+	// 2. Build `bind` opcodes for imported `__DATA,__got` entries AND imported `__DATA` 8-byte pointers (e.g. RTTI/vtables)!
 	fld_vec<::std::byte> bind_opcodes{};
-	for (::std::size_t gi{}; gi != got_syms.size(); ++gi)
-	{
-		auto *s{got_syms[gi]};
+	::std::int64_t cur_bind_addend{};
+	auto emit_one_bind = [&](macho_sym_slot_t *s, ::std::uint64_t data_off, ::std::int64_t addend) {
 		auto const &pl{s->payload};
-		if (pl.origin != macho_sym_tier::dylib_import && pl.origin != macho_sym_tier::undefined)
-		{
-			continue;
-		}
 		if (bind_opcodes.empty())
 		{
 			bind_opcodes.push_back(::std::byte{0x51u}); // BIND_OPCODE_SET_TYPE_IMM | BIND_TYPE_POINTER (1)
@@ -2548,9 +3002,29 @@ errc link_macho_invocation(
 			bind_opcodes.push_back(static_cast<::std::byte>(static_cast<unsigned char>(c)));
 		}
 		bind_opcodes.push_back(::std::byte{0x00u});
+		if (addend != cur_bind_addend)
+		{
+			bind_opcodes.push_back(::std::byte{0x60u}); // BIND_OPCODE_SET_ADDEND_SLEB
+			append_sleb(bind_opcodes, addend);
+			cur_bind_addend = addend;
+		}
 		bind_opcodes.push_back(static_cast<::std::byte>(0x70u | data_seg_ordinal)); // SET_SEGMENT_AND_OFFSET_ULEB
-		append_uleb(bind_opcodes, (got_base_va - data_seg_vmaddr) + gi * 8u);
+		append_uleb(bind_opcodes, data_off);
 		bind_opcodes.push_back(::std::byte{0x90u}); // BIND_OPCODE_DO_BIND
+	};
+	for (::std::size_t gi{}; gi != got_syms.size(); ++gi)
+	{
+		auto *s{got_syms[gi]};
+		auto const &pl{s->payload};
+		if (pl.origin != macho_sym_tier::dylib_import && pl.origin != macho_sym_tier::undefined)
+		{
+			continue;
+		}
+		emit_one_bind(s, (got_base_va - data_seg_vmaddr) + gi * 8u, 0);
+	}
+	for (auto const &db : data_binds)
+	{
+		emit_one_bind(db.slot, db.data_offset, db.addend);
 	}
 	if (!bind_opcodes.empty())
 	{
@@ -2585,7 +3059,7 @@ errc link_macho_invocation(
 			}
 		}
 		else if ((pl.origin == macho_sym_tier::dylib_import || pl.origin == macho_sym_tier::undefined) &&
-				 (pl.got_idx != 0xFFFFFFFFu || pl.stub_idx != 0xFFFFFFFFu))
+				 (pl.got_idx != 0xFFFFFFFFu || pl.stub_idx != 0xFFFFFFFFu || pl.has_data_bind.load(::std::memory_order_relaxed)))
 		{
 			symtab_undefs.push_back(__builtin_addressof(s));
 		}
@@ -3003,6 +3477,194 @@ errc link_macho_invocation(
 			}
 		}
 
+		// 2b. Synthesize `__TEXT,__unwind_info` (`UNWIND_SECTION_VERSION = 1`, `UNWIND_SECOND_LEVEL_REGULAR = 2`)!
+		if (unwind_idx_in_text != 0xFFFFFFFFu && !cu_raw_records.empty())
+		{
+			struct resolved_unwind_rec
+			{
+				::std::uint32_t func_off{};
+				::std::uint32_t range_len{};
+				::std::uint32_t encoding{};
+				::std::uint32_t lsda_off{};
+			};
+			fld_vec<resolved_unwind_rec> u_recs{};
+			u_recs.reserve(cu_raw_records.size());
+
+			for (auto const &cr : cu_raw_records)
+			{
+				auto const &obj{objects[cr.file_id]};
+				auto const &sc{obj.sections[cr.cu_sec_idx]};
+				::std::byte const *rp{sc.data + cr.rec_off};
+
+				auto resolve_cu_ptr = [&](::std::int32_t rel_idx, ::std::uint32_t fld_off, bool prefer_local_sec) noexcept -> ::std::uint64_t {
+					::std::uint64_t const in_v{::fast_ld::core::read_le<::std::uint64_t>(rp + fld_off)};
+					if (rel_idx < 0)
+					{
+						return in_v;
+					}
+					auto const &rel{sc.relocs[static_cast<::std::size_t>(rel_idx)]};
+					if (rel.is_extern())
+					{
+						::std::uint32_t const snum{rel.symnum()};
+						if (snum < obj.symbols.size())
+						{
+							auto const &sy{obj.symbols[snum]};
+							if (!prefer_local_sec && sy.global_slot != nullptr)
+							{
+								return static_cast<macho_sym_slot_t const *>(sy.global_slot)->payload.final_va + in_v;
+							}
+							if (sy.n_sect > 0u && sy.n_sect < obj.sections.size())
+							{
+								auto const &tsc{obj.sections[sy.n_sect]};
+								return tsc.out_va + (sy.n_value - tsc.in_addr) + in_v;
+							}
+							if (sy.global_slot != nullptr)
+							{
+								return static_cast<macho_sym_slot_t const *>(sy.global_slot)->payload.final_va + in_v;
+							}
+						}
+						return 0ULL;
+					}
+					::std::uint32_t const tsec{rel.symnum()};
+					if (tsec > 0u && tsec < obj.sections.size())
+					{
+						auto const &tsc{obj.sections[tsec]};
+						return tsc.out_va + (in_v - tsc.in_addr);
+					}
+					return 0ULL;
+				};
+
+				::std::uint64_t const f_va{resolve_cu_ptr(cr.func_rel_idx, 0u, true)};
+				if (f_va < text_base_va)
+				{
+					continue;
+				}
+				::std::uint64_t const l_va{cr.has_lsda ? resolve_cu_ptr(cr.lsda_rel_idx, 24u, false) : 0ULL};
+				bool const actual_lsda{l_va > text_base_va};
+
+				::std::uint32_t enc{cr.encoding & ~0x70000000u};
+				if (cr.pers_index_1based != 0u)
+				{
+					enc |= (static_cast<::std::uint32_t>(cr.pers_index_1based & 3u) << 28u);
+				}
+				if (actual_lsda)
+				{
+					enc |= 0x40000000u; // UNWIND_HAS_LSDA
+				}
+
+				resolved_unwind_rec ur{};
+				ur.func_off = static_cast<::std::uint32_t>(f_va - text_base_va);
+				ur.range_len = cr.range_len;
+				ur.encoding = enc;
+				ur.lsda_off = actual_lsda ? static_cast<::std::uint32_t>(l_va - text_base_va) : 0u;
+				u_recs.push_back(ur);
+			}
+
+			if (!u_recs.empty())
+			{
+				::fast_io::operations::parallel_qsort(pool, u_recs.begin(), u_recs.end(), [](auto const &a, auto const &b) noexcept {
+					return a.func_off < b.func_off;
+				});
+				::std::size_t uw{1u};
+				for (::std::size_t ui{1u}; ui < u_recs.size(); ++ui)
+				{
+					if (u_recs[ui].func_off != u_recs[uw - 1u].func_off)
+					{
+						u_recs[uw++] = u_recs[ui];
+					}
+				}
+				u_recs.resize(uw);
+
+				::std::size_t const n_u{u_recs.size()};
+				::std::size_t const n_pages{(n_u + 510u) / 511u};
+				fld_vec<::std::pair<::std::uint32_t, ::std::uint32_t>> lsda_entries{};
+				fld_vec<::std::uint32_t> page_first_lsda_idx(n_pages + 1u, 0u);
+				for (::std::size_t pi{}; pi != n_pages; ++pi)
+				{
+					page_first_lsda_idx[pi] = static_cast<::std::uint32_t>(lsda_entries.size());
+					::std::size_t const pb{pi * 511u};
+					::std::size_t const pe{(pb + 511u < n_u) ? (pb + 511u) : n_u};
+					for (::std::size_t ei{pb}; ei != pe; ++ei)
+					{
+						if (u_recs[ei].lsda_off != 0u)
+						{
+							lsda_entries.push_back({u_recs[ei].func_off, u_recs[ei].lsda_off});
+						}
+					}
+				}
+				page_first_lsda_idx[n_pages] = static_cast<::std::uint32_t>(lsda_entries.size());
+
+				::std::byte *up{base + text_secs[unwind_idx_in_text].file_off};
+				::std::uint32_t const pers_off{28u};
+				::std::uint32_t const pers_cnt{static_cast<::std::uint32_t>(cu_personalities.size())};
+				::std::uint32_t const idx_off{pers_off + pers_cnt * 4u};
+				::std::uint32_t const idx_cnt{static_cast<::std::uint32_t>(n_pages + 1u)};
+				::std::uint32_t const lsda_off_base{idx_off + idx_cnt * 12u};
+				::std::uint32_t const pages_off_base{static_cast<::std::uint32_t>(
+					::fast_ld::core::align_up(lsda_off_base + lsda_entries.size() * 8u, 4u))};
+
+				// `unwind_info_section_header` (28 bytes):
+				::fast_ld::core::write_le<::std::uint32_t>(up + 0u, 1u); // UNWIND_SECTION_VERSION = 1
+				::fast_ld::core::write_le<::std::uint32_t>(up + 4u, 28u);
+				::fast_ld::core::write_le<::std::uint32_t>(up + 8u, 0u);
+				::fast_ld::core::write_le<::std::uint32_t>(up + 12u, pers_off);
+				::fast_ld::core::write_le<::std::uint32_t>(up + 16u, pers_cnt);
+				::fast_ld::core::write_le<::std::uint32_t>(up + 20u, idx_off);
+				::fast_ld::core::write_le<::std::uint32_t>(up + 24u, idx_cnt);
+
+				// Personality GOT pointer image-relative offsets:
+				for (::std::uint32_t pi{}; pi != pers_cnt; ++pi)
+				{
+					::std::uint64_t const gslot_va{
+						got_base_va + static_cast<::std::uint64_t>(cu_personalities[pi]->payload.got_idx) * 8u};
+					::fast_ld::core::write_le<::std::uint32_t>(
+						up + pers_off + pi * 4u, static_cast<::std::uint32_t>(gslot_va - text_base_va));
+				}
+
+				// Top-level `unwind_info_section_header_index_entry` array + sentinel:
+				for (::std::size_t pi{}; pi != n_pages; ++pi)
+				{
+					::std::byte *ip{up + idx_off + pi * 12u};
+					::fast_ld::core::write_le<::std::uint32_t>(ip + 0u, u_recs[pi * 511u].func_off);
+					::fast_ld::core::write_le<::std::uint32_t>(ip + 4u, pages_off_base + static_cast<::std::uint32_t>(pi * 4096u));
+					::fast_ld::core::write_le<::std::uint32_t>(ip + 8u, lsda_off_base + page_first_lsda_idx[pi] * 8u);
+				}
+				{
+					auto const &last_u{u_recs.back()};
+					::std::byte *sip{up + idx_off + n_pages * 12u};
+					::fast_ld::core::write_le<::std::uint32_t>(sip + 0u, last_u.func_off + last_u.range_len + 1u);
+					::fast_ld::core::write_le<::std::uint32_t>(sip + 4u, 0u);
+					::fast_ld::core::write_le<::std::uint32_t>(sip + 8u, lsda_off_base + page_first_lsda_idx[n_pages] * 8u);
+				}
+
+				// LSDA index entries:
+				for (::std::size_t li{}; li != lsda_entries.size(); ++li)
+				{
+					::std::byte *lp{up + lsda_off_base + li * 8u};
+					::fast_ld::core::write_le<::std::uint32_t>(lp + 0u, lsda_entries[li].first);
+					::fast_ld::core::write_le<::std::uint32_t>(lp + 4u, lsda_entries[li].second);
+				}
+
+				// Second-level `UNWIND_SECOND_LEVEL_REGULAR` (`kind = 2`) pages:
+				for (::std::size_t pi{}; pi != n_pages; ++pi)
+				{
+					::std::size_t const pb{pi * 511u};
+					::std::size_t const pe{(pb + 511u < n_u) ? (pb + 511u) : n_u};
+					::std::uint16_t const cnt{static_cast<::std::uint16_t>(pe - pb)};
+					::std::byte *pp{up + pages_off_base + pi * 4096u};
+					::fast_ld::core::write_le<::std::uint32_t>(pp + 0u, 2u); // UNWIND_SECOND_LEVEL_REGULAR
+					::fast_ld::core::write_le<::std::uint16_t>(pp + 4u, 8u); // entryPageOffset = 8
+					::fast_ld::core::write_le<::std::uint16_t>(pp + 6u, cnt);
+					for (::std::uint16_t k{}; k != cnt; ++k)
+					{
+						::std::byte *ep{pp + 8u + static_cast<::std::size_t>(k) * 8u};
+						::fast_ld::core::write_le<::std::uint32_t>(ep + 0u, u_recs[pb + k].func_off);
+						::fast_ld::core::write_le<::std::uint32_t>(ep + 4u, u_recs[pb + k].encoding);
+					}
+				}
+			}
+		}
+
 		// 3. Scatter-Copy All Live Input Sections & Patch Mach-O Relocations in Parallel!
 		fld_vec<::std::pair<macho_sec_chunk *, ::std::uint32_t>> work_chunks{};
 		for (auto const &os : text_secs)
@@ -3050,10 +3712,63 @@ errc link_macho_invocation(
 			for (::std::size_t ri{}; ri < nrels; ++ri)
 			{
 #if (defined(__GNUC__) || defined(__clang__)) && (FAST_LD_SIMD_WIDTH_BITS >= 128)
-				// Multi-ISA SIMD fast-path (`AVX-512` / `AVX10` / `AVX2` / `SSE4.2` / `SSE2` / `NEON` / `LASX` / `Wasm128`)
-				// for consecutive external Mach-O `x86_64` `BRANCH`/`SIGNED` (1/2) or `arm64` `BRANCH26` (2)!
+				// Multi-ISA SIMD & Fused-Pair fast-path (`AVX-512` / `AVX10` / `AVX2` / `SSE4.2` / `SSE2` / `NEON` / `LASX` / `Wasm128`)
+				// for Mach-O `arm64` `BRANCH26` (4-wide / 2-wide) + fused `(PAGEOFF12, PAGE21)` & `(GOT_LOAD_PAGEOFF12, GOT_LOAD_PAGE21)`!
 				if (!has_subtractor && pending_arm64_addend == 0 && ri + 2u <= nrels)
 				{
+					if (cfg.arch == macho_arch_kind::arm64 && ri + 4u <= nrels)
+					{
+						MachoRelocInfo const &q0{rels[ri]};
+						MachoRelocInfo const &q1{rels[ri + 1u]};
+						MachoRelocInfo const &q2{rels[ri + 2u]};
+						MachoRelocInfo const &q3{rels[ri + 3u]};
+						if (q0.is_extern() && q1.is_extern() && q2.is_extern() && q3.is_extern() &&
+							q0.type() == 2u && q1.type() == 2u && q2.type() == 2u && q3.type() == 2u)
+						{
+							::std::uint32_t const s0{q0.symnum()}, s1{q1.symnum()}, s2{q2.symnum()}, s3{q3.symnum()};
+							::std::uint32_t const o0{static_cast<::std::uint32_t>(q0.r_address)};
+							::std::uint32_t const o1{static_cast<::std::uint32_t>(q1.r_address)};
+							::std::uint32_t const o2{static_cast<::std::uint32_t>(q2.r_address)};
+							::std::uint32_t const o3{static_cast<::std::uint32_t>(q3.r_address)};
+							if (s0 < lut_n && s1 < lut_n && s2 < lut_n && s3 < lut_n &&
+								static_cast<::std::uint64_t>(o0) + 4ULL <= sc->size &&
+								static_cast<::std::uint64_t>(o1) + 4ULL <= sc->size &&
+								static_cast<::std::uint64_t>(o2) + 4ULL <= sc->size &&
+								static_cast<::std::uint64_t>(o3) + 4ULL <= sc->size &&
+								o0 != o1 && o1 != o2 && o2 != o3 && o0 != o2 && o0 != o3 && o1 != o3)
+							{
+								using ::fast_ld::core::simd_reloc::v2i64;
+								using ::fast_ld::core::simd_reloc::v2u32;
+								using ::fast_ld::core::simd_reloc::v2u64;
+								using ::fast_ld::core::simd_reloc::v4u32;
+								v2i64 const vs0{static_cast<::std::int64_t>(lut_p[s0].final_va), static_cast<::std::int64_t>(lut_p[s1].final_va)};
+								v2i64 const vs1{static_cast<::std::int64_t>(lut_p[s2].final_va), static_cast<::std::int64_t>(lut_p[s3].final_va)};
+								v2i64 const vp0{static_cast<::std::int64_t>(sc->out_va + o0), static_cast<::std::int64_t>(sc->out_va + o1)};
+								v2i64 const vp1{static_cast<::std::int64_t>(sc->out_va + o2), static_cast<::std::int64_t>(sc->out_va + o3)};
+								v2i64 const vd0{(vs0 - vp0) >> 2};
+								v2i64 const vd1{(vs1 - vp1) >> 2};
+								v4u32 const vn{__builtin_shufflevector(
+												   __builtin_convertvector(reinterpret_cast<v2u64>(vd0), v2u32),
+												   __builtin_convertvector(reinterpret_cast<v2u64>(vd1), v2u32),
+												   0, 1, 2, 3) &
+											   0x03FFFFFFu};
+								v4u32 const vorig{::fast_ld::core::read_le<::std::uint32_t>(dst + o0),
+												  ::fast_ld::core::read_le<::std::uint32_t>(dst + o1),
+												  ::fast_ld::core::read_le<::std::uint32_t>(dst + o2),
+												  ::fast_ld::core::read_le<::std::uint32_t>(dst + o3)};
+								v4u32 const vpatched{(vorig & 0xFC000000u) | vn};
+								alignas(16)::std::uint32_t out4[4];
+								__builtin_memcpy(out4, __builtin_addressof(vpatched), 16u);
+								::fast_ld::core::write_le<::std::uint32_t>(dst + o0, out4[0]);
+								::fast_ld::core::write_le<::std::uint32_t>(dst + o1, out4[1]);
+								::fast_ld::core::write_le<::std::uint32_t>(dst + o2, out4[2]);
+								::fast_ld::core::write_le<::std::uint32_t>(dst + o3, out4[3]);
+								ri += 3u;
+								continue;
+							}
+						}
+					}
+
 					MachoRelocInfo const &r0{rels[ri]};
 					MachoRelocInfo const &r1{rels[ri + 1u]};
 					if (r0.is_extern() && r1.is_extern())
@@ -3068,6 +3783,64 @@ errc link_macho_invocation(
 							static_cast<::std::uint64_t>(o0) + 4ULL <= sc->size &&
 							static_cast<::std::uint64_t>(o1) + 4ULL <= sc->size)
 						{
+							// Mach-O `arm64` emits `(PAGEOFF12, PAGE21)` (4, 3) or `(GOT_LOAD_PAGEOFF12, GOT_LOAD_PAGE21)` (6, 5)
+							// in descending `r_address` order (`o0 == o1 + 4`) for ~80% of symbol accesses!
+							if (cfg.arch == macho_arch_kind::arm64 && s0 == s1 &&
+								((t0 == 4u && t1 == 3u && o1 + 4u == o0) || (t0 == 3u && t1 == 4u && o0 + 4u == o1)))
+							{
+								::std::uint32_t const base_o{(t1 == 3u) ? o1 : o0};
+								::std::uint64_t const tgt{lut_p[s0].final_va};
+								::std::uint64_t const pair64{::fast_ld::core::read_le<::std::uint64_t>(dst + base_o)};
+								::std::uint32_t const lo32{::fast_ld::core::simd_reloc::patch_arm64_adrp_word(
+									static_cast<::std::uint32_t>(pair64),
+									static_cast<::std::int64_t>(tgt),
+									static_cast<::std::int64_t>(sc->out_va + base_o))};
+								auto hi32{static_cast<::std::uint32_t>(pair64 >> 32u)};
+								unsigned const scale{((hi32 & 0x3B000000u) == 0x39000000u) ? ((hi32 >> 30u) & 3u) : 0u};
+								hi32 = (hi32 & ~(0xFFFu << 10u)) | ((static_cast<::std::uint32_t>((tgt & 0xFFFULL) >> scale) & 0xFFFu) << 10u);
+								::fast_ld::core::write_le<::std::uint64_t>(
+									dst + base_o, static_cast<::std::uint64_t>(lo32) | (static_cast<::std::uint64_t>(hi32) << 32u));
+								ri += 1u;
+								continue;
+							}
+							if (cfg.arch == macho_arch_kind::arm64 && s0 == s1 &&
+								((t0 == 6u && t1 == 5u && o1 + 4u == o0) || (t0 == 5u && t1 == 6u && o0 + 4u == o1)))
+							{
+								::std::uint32_t const base_o{(t1 == 5u) ? o1 : o0};
+								auto const &le{lut_p[s0]};
+								::std::uint64_t const gslot{le.got_and_local & ~1ULL};
+								bool const is_loc{(le.got_and_local & 1ULL) != 0ULL};
+								::std::uint64_t const pair64{::fast_ld::core::read_le<::std::uint64_t>(dst + base_o)};
+								auto const raw_lo{static_cast<::std::uint32_t>(pair64)};
+								auto const raw_hi{static_cast<::std::uint32_t>(pair64 >> 32u)};
+								::std::int64_t const P0{static_cast<::std::int64_t>(sc->out_va + base_o)};
+								::std::uint32_t const rd{raw_lo & 0x1Fu};
+								if (is_loc && rd < 31u && ((raw_hi & 0xFFC00000u) == 0xF9400000u) &&
+									((raw_hi >> 5u) & 0x1Fu) == rd && (raw_hi & 0x1Fu) == rd)
+								{
+									::std::int64_t const sym_va{static_cast<::std::int64_t>(le.final_va)};
+									::std::int64_t const pg{((sym_va & ~0xFFFLL) - (P0 & ~0xFFFLL)) >> 12};
+									if (::fast_ld::core::check_signed_range<21u>(pg)) [[likely]]
+									{
+										auto const imm{static_cast<::std::uint32_t>(pg)};
+										::std::uint32_t const lo32{(raw_lo & 0x9F00001Fu) | ((imm & 3u) << 29u) | (((imm >> 2u) & 0x7FFFFu) << 5u)};
+										::std::uint32_t const hi32{
+											0x91000000u | ((static_cast<::std::uint32_t>(sym_va) & 0xFFFu) << 10u) | (rd << 5u) | rd};
+										::fast_ld::core::write_le<::std::uint64_t>(
+											dst + base_o, static_cast<::std::uint64_t>(lo32) | (static_cast<::std::uint64_t>(hi32) << 32u));
+										ri += 1u;
+										continue;
+									}
+								}
+								::std::uint32_t const lo32{::fast_ld::core::simd_reloc::patch_arm64_adrp_word(
+									raw_lo, static_cast<::std::int64_t>(gslot), P0)};
+								::std::uint32_t const hi32{
+									(raw_hi & ~(0xFFFu << 10u)) | ((static_cast<::std::uint32_t>((gslot & 0xFFFULL) >> 3u) & 0xFFFu) << 10u)};
+								::fast_ld::core::write_le<::std::uint64_t>(
+									dst + base_o, static_cast<::std::uint64_t>(lo32) | (static_cast<::std::uint64_t>(hi32) << 32u));
+								ri += 1u;
+								continue;
+							}
 							if (cfg.arch == macho_arch_kind::x86_64 &&
 								(t0 == 1u || t0 == 2u) && (t1 == 1u || t1 == 2u))
 							{
@@ -3173,7 +3946,7 @@ errc link_macho_invocation(
 						}
 						else
 						{
-							S = tsc.out_va;
+							S = (rtype == 0u || rtype == 1u) ? (tsc.out_va - tsc.in_addr) : tsc.out_va;
 						}
 					}
 				}

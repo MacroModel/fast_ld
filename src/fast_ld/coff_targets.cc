@@ -1202,7 +1202,16 @@ errc link_coff_invocation(
 	}
 
 	// Build Concurrent Symbol Table!
-	coff_symtab_t symtab{objects.size() * 64u + dll_imports.size() * 4u + 512u};
+	::std::size_t coff_est_syms{dll_imports.size() * 4u + 512u};
+	for (auto const &o : objects)
+	{
+		coff_est_syms += (o.symbols.size() > 16u ? o.symbols.size() : 16u);
+	}
+	for (auto const &bm : bitcodes)
+	{
+		coff_est_syms += bm.symbols.size();
+	}
+	coff_symtab_t symtab{coff_est_syms};
 
 	auto make_rank = [](coff_sym_tier t, ::std::uint32_t prio, ::std::uint32_t idx) constexpr noexcept -> ::std::uint64_t {
 		return (static_cast<::std::uint64_t>(t) << 56u) |

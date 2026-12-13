@@ -542,10 +542,7 @@ errc link_aout_invocation(
 	::std::size_t est_syms{64u};
 	for (auto const &o : objects)
 	{
-		if (o.alive.load(::std::memory_order_relaxed))
-		{
-			est_syms += o.symbols.size();
-		}
+		est_syms += o.symbols.size();
 	}
 	aout_symtab_t symtab{est_syms + 64u};
 

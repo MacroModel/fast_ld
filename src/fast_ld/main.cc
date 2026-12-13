@@ -2,8 +2,12 @@
 #include <string_view>
 
 #if !defined(_WIN32)
+#include <climits>
 #include <cstdlib>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 #endif
 
 #include <fast_io.h>
@@ -22,18 +26,63 @@ int main(int argc, char **argv)
 	if (argc >= 3 && (::std::strcmp(argv[1], "-run") == 0 || ::std::strcmp(argv[1], "--run") == 0))
 	{
 		char self_buf[4096]{};
+		::std::size_t self_len{};
+#if defined(__APPLE__)
+		char raw_exe[4096]{};
+		::std::uint32_t raw_sz{static_cast<::std::uint32_t>(sizeof(raw_exe))};
+		if (::_NSGetExecutablePath(raw_exe, __builtin_addressof(raw_sz)) == 0)
+		{
+			if (::realpath(raw_exe, self_buf) != nullptr)
+			{
+				self_len = ::std::strlen(self_buf);
+			}
+			else
+			{
+				self_len = ::std::strlen(raw_exe);
+				if (self_len < sizeof(self_buf))
+				{
+					__builtin_memcpy(self_buf, raw_exe, self_len + 1u);
+				}
+			}
+		}
+#else
 		ssize_t const n{::readlink("/proc/self/exe", self_buf, sizeof(self_buf) - 1u)};
 		if (n > 0)
 		{
 			self_buf[n] = '\0';
+			self_len = static_cast<::std::size_t>(n);
+		}
+#endif
+		if (self_len > 0u)
+		{
 			::setenv("FLD_PATH", self_buf, 1);
 
-			::std::string_view const self_sv{self_buf, static_cast<::std::size_t>(n)};
+			::std::string_view const self_sv{self_buf, self_len};
 			auto const [exe_dir, _]{::fast_ld::core::split_parent_and_filename(self_sv)};
 
+#if defined(__APPLE__)
+			auto const cand0{::fast_io::concat_fast_io(exe_dir, "/libfld-wrapper.dylib")};
+			auto const cand1{::fast_io::concat_fast_io(exe_dir, "/fld-wrapper.dylib")};
+			auto const cand2{::fast_io::concat_fast_io(exe_dir, "/../lib/fld/fld-wrapper.dylib")};
+			auto const cand3{::fast_io::concat_fast_io(exe_dir, "/replace_fld/lib/fld/fld-wrapper.dylib")};
+			auto const cand4{::fast_io::concat_fast_io(exe_dir, "/fld-wrapper.so")};
+			auto const cand5{::fast_io::concat_fast_io(exe_dir, "/../lib/fld/fld-wrapper.so")};
+			::std::string_view wrapper_so{};
+			for (auto const *c : {__builtin_addressof(cand1), __builtin_addressof(cand0), __builtin_addressof(cand2),
+								  __builtin_addressof(cand3), __builtin_addressof(cand4), __builtin_addressof(cand5)})
+			{
+				if (::access(c->c_str(), R_OK) == 0)
+				{
+					wrapper_so = {c->data(), c->size()};
+					break;
+				}
+			}
+			constexpr char const *preload_var{"DYLD_INSERT_LIBRARIES"};
+#else
 			// Locate `fld-wrapper.so` either adjacent to `fld` or in `../lib/fld/fld-wrapper.so`:
 			auto const cand1{::fast_io::concat_fast_io(exe_dir, "/fld-wrapper.so")};
 			auto const cand2{::fast_io::concat_fast_io(exe_dir, "/../lib/fld/fld-wrapper.so")};
+			auto const cand3{::fast_io::concat_fast_io(exe_dir, "/replace_fld/lib/fld/fld-wrapper.so")};
 			::std::string_view wrapper_so{};
 			if (::access(cand1.c_str(), R_OK) == 0)
 			{
@@ -43,31 +92,47 @@ int main(int argc, char **argv)
 			{
 				wrapper_so = {cand2.data(), cand2.size()};
 			}
+			else if (::access(cand3.c_str(), R_OK) == 0)
+			{
+				wrapper_so = {cand3.data(), cand3.size()};
+			}
+			constexpr char const *preload_var{"LD_PRELOAD"};
+#endif
 			if (!wrapper_so.empty())
 			{
-				char const *old_preload{::getenv("LD_PRELOAD")};
+				char const *old_preload{::getenv(preload_var)};
 				if (old_preload != nullptr && old_preload[0] != '\0')
 				{
 					auto const merged{::fast_io::concat_fast_io(
 						wrapper_so, ":", ::fast_io::mnp::os_c_str(old_preload))};
-					::setenv("LD_PRELOAD", merged.c_str(), 1);
+					::setenv(preload_var, merged.c_str(), 1);
 				}
 				else
 				{
 					auto const single{::fast_io::concat_fast_io(wrapper_so)};
-					::setenv("LD_PRELOAD", single.c_str(), 1);
+					::setenv(preload_var, single.c_str(), 1);
 				}
 			}
 
-			// Also prepend `../libexec/fld` (if present) so `PATH`-based `ld` lookups resolve to `fast_ld`:
-			auto const libexec_dir{::fast_io::concat_fast_io(exe_dir, "/../libexec/fld")};
-			if (::access(libexec_dir.c_str(), X_OK) == 0)
+			// Also prepend `../libexec/fld` or `replace_fld/libexec/fld` (if present) so `PATH`-based `ld` lookups resolve to `fast_ld`:
+			auto const libexec_dir1{::fast_io::concat_fast_io(exe_dir, "/../libexec/fld")};
+			auto const libexec_dir2{::fast_io::concat_fast_io(exe_dir, "/replace_fld/libexec/fld")};
+			::std::string_view chosen_libexec{};
+			if (::access(libexec_dir1.c_str(), X_OK) == 0)
+			{
+				chosen_libexec = {libexec_dir1.data(), libexec_dir1.size()};
+			}
+			else if (::access(libexec_dir2.c_str(), X_OK) == 0)
+			{
+				chosen_libexec = {libexec_dir2.data(), libexec_dir2.size()};
+			}
+			if (!chosen_libexec.empty())
 			{
 				char const *old_path{::getenv("PATH")};
 				if (old_path != nullptr && old_path[0] != '\0')
 				{
 					auto const new_path{::fast_io::concat_fast_io(
-						libexec_dir, ":", ::fast_io::mnp::os_c_str(old_path))};
+						chosen_libexec, ":", ::fast_io::mnp::os_c_str(old_path))};
 					::setenv("PATH", new_path.c_str(), 1);
 				}
 			}

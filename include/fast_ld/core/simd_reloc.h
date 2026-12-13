@@ -639,12 +639,20 @@ inline void apply_elf_x86_64_relocs_dwl_simd(
 
 struct elf_arm64_sym_lut_entry
 {
-	::std::uint64_t abs_va{};      // R_AARCH64_ABS64 / ABS32 / ADD_ABS_LO12_NC / LDST*_ABS_LO12_NC
-	::std::uint64_t pc_va{};       // R_AARCH64_PREL32 / PREL64 / ADR_PREL_PG_HI21
-	::std::uint64_t plt_va{};      // R_AARCH64_CALL26 / JUMP26
-	::std::uint64_t got_slot_va{}; // R_AARCH64_ADR_GOT_PAGE / LD64_GOT_LO12_NC (0 -> fallback)
+	::std::uint64_t abs_va{};        // R_AARCH64_ABS64 / ABS32 / ADD_ABS_LO12_NC / LDST*_ABS_LO12_NC
+	::std::uint64_t pc_va{};         // R_AARCH64_PREL32 / PREL64 / ADR_PREL_PG_HI21 / CONDBR19 / TSTBR14
+	::std::uint64_t plt_va{};        // R_AARCH64_CALL26 / JUMP26
+	::std::uint64_t got_and_flags{}; // `(got_slot_va & ~1ULL) | (sym_is_local_fixed ? 1ULL : 0ULL)`
 };
 static_assert(sizeof(elf_arm64_sym_lut_entry) == 32u);
+
+[[nodiscard]] FAST_LD_ALWAYS_INLINE inline ::std::uint32_t
+patch_arm64_adrp_word(::std::uint32_t insn, ::std::int64_t target_va, ::std::int64_t adrp_va) noexcept
+{
+	::std::int64_t const pg{((target_va & ~0xFFFLL) - (adrp_va & ~0xFFFLL)) >> 12};
+	auto const imm{static_cast<::std::uint32_t>(pg)};
+	return (insn & 0x9F00001Fu) | ((imm & 3u) << 29u) | (((imm >> 2u) & 0x7FFFFu) << 5u);
+}
 
 template <typename NormReloc, typename FallbackFn>
 inline void apply_elf_arm64_relocs_dwl_simd(
@@ -697,10 +705,100 @@ inline void apply_elf_arm64_relocs_dwl_simd(
 					return;
 				}
 				break;
+			case 260u: // R_AARCH64_PREL64
+				if (ro + 8ULL <= sec_size) [[likely]]
+				{
+					write_le<::std::int64_t>(loc, static_cast<::std::int64_t>(le.pc_va) + A - P);
+					return;
+				}
+				break;
 			case 261u: // R_AARCH64_PREL32
 				if (ro + 4ULL <= sec_size) [[likely]]
 				{
 					write_le<::std::int32_t>(loc, static_cast<::std::int32_t>(static_cast<::std::int64_t>(le.pc_va) + A - P));
+					return;
+				}
+				break;
+			case 274u: // R_AARCH64_ADR_PREL_LO21
+				if (ro + 4ULL <= sec_size) [[likely]]
+				{
+					auto const d{static_cast<::std::uint32_t>(static_cast<::std::int64_t>(le.pc_va) + A - P)};
+					::std::uint32_t insn{read_le<::std::uint32_t>(loc)};
+					insn = (insn & 0x9F00001Fu) | ((d & 3u) << 29u) | (((d >> 2u) & 0x7FFFFu) << 5u);
+					write_le<::std::uint32_t>(loc, insn);
+					return;
+				}
+				break;
+			case 275u: // R_AARCH64_ADR_PREL_PG_HI21
+			case 276u: // R_AARCH64_ADR_PREL_PG_HI21_NC
+				if (ro + 4ULL <= sec_size) [[likely]]
+				{
+					write_le<::std::uint32_t>(
+						loc, patch_arm64_adrp_word(read_le<::std::uint32_t>(loc), static_cast<::std::int64_t>(le.pc_va) + A, P));
+					return;
+				}
+				break;
+			case 277u: // R_AARCH64_ADD_ABS_LO12_NC
+			case 278u: // R_AARCH64_LDST8_ABS_LO12_NC
+				if (ro + 4ULL <= sec_size) [[likely]]
+				{
+					auto const imm12{static_cast<::std::uint32_t>(static_cast<::std::int64_t>(le.abs_va) + A) & 0xFFFu};
+					::std::uint32_t const insn{(read_le<::std::uint32_t>(loc) & 0xFFC003FFu) | (imm12 << 10u)};
+					write_le<::std::uint32_t>(loc, insn);
+					return;
+				}
+				break;
+			case 284u: // R_AARCH64_LDST16_ABS_LO12_NC
+				if (ro + 4ULL <= sec_size) [[likely]]
+				{
+					auto const imm12{(static_cast<::std::uint32_t>(static_cast<::std::int64_t>(le.abs_va) + A) & 0xFFFu) >> 1u};
+					::std::uint32_t const insn{(read_le<::std::uint32_t>(loc) & 0xFFC003FFu) | (imm12 << 10u)};
+					write_le<::std::uint32_t>(loc, insn);
+					return;
+				}
+				break;
+			case 285u: // R_AARCH64_LDST32_ABS_LO12_NC
+				if (ro + 4ULL <= sec_size) [[likely]]
+				{
+					auto const imm12{(static_cast<::std::uint32_t>(static_cast<::std::int64_t>(le.abs_va) + A) & 0xFFFu) >> 2u};
+					::std::uint32_t const insn{(read_le<::std::uint32_t>(loc) & 0xFFC003FFu) | (imm12 << 10u)};
+					write_le<::std::uint32_t>(loc, insn);
+					return;
+				}
+				break;
+			case 286u: // R_AARCH64_LDST64_ABS_LO12_NC
+				if (ro + 4ULL <= sec_size) [[likely]]
+				{
+					auto const imm12{(static_cast<::std::uint32_t>(static_cast<::std::int64_t>(le.abs_va) + A) & 0xFFFu) >> 3u};
+					::std::uint32_t const insn{(read_le<::std::uint32_t>(loc) & 0xFFC003FFu) | (imm12 << 10u)};
+					write_le<::std::uint32_t>(loc, insn);
+					return;
+				}
+				break;
+			case 299u: // R_AARCH64_LDST128_ABS_LO12_NC
+				if (ro + 4ULL <= sec_size) [[likely]]
+				{
+					auto const imm12{(static_cast<::std::uint32_t>(static_cast<::std::int64_t>(le.abs_va) + A) & 0xFFFu) >> 4u};
+					::std::uint32_t const insn{(read_le<::std::uint32_t>(loc) & 0xFFC003FFu) | (imm12 << 10u)};
+					write_le<::std::uint32_t>(loc, insn);
+					return;
+				}
+				break;
+			case 279u: // R_AARCH64_TSTBR14
+				if (ro + 4ULL <= sec_size) [[likely]]
+				{
+					auto const d{static_cast<::std::uint32_t>((static_cast<::std::int64_t>(le.pc_va) + A - P) >> 2)};
+					::std::uint32_t const insn{(read_le<::std::uint32_t>(loc) & ~(0x3FFFu << 5u)) | ((d & 0x3FFFu) << 5u)};
+					write_le<::std::uint32_t>(loc, insn);
+					return;
+				}
+				break;
+			case 280u: // R_AARCH64_CONDBR19
+				if (ro + 4ULL <= sec_size) [[likely]]
+				{
+					auto const d{static_cast<::std::uint32_t>((static_cast<::std::int64_t>(le.pc_va) + A - P) >> 2)};
+					::std::uint32_t const insn{(read_le<::std::uint32_t>(loc) & ~(0x7FFFFu << 5u)) | ((d & 0x7FFFFu) << 5u)};
+					write_le<::std::uint32_t>(loc, insn);
 					return;
 				}
 				break;
@@ -715,38 +813,29 @@ inline void apply_elf_arm64_relocs_dwl_simd(
 					return;
 				}
 				break;
-			case 275u: // R_AARCH64_ADR_PREL_PG_HI21
-				if (ro + 4ULL <= sec_size) [[likely]]
+			case 311u: // R_AARCH64_ADR_GOT_PAGE
+			{
+				::std::uint64_t const gslot{le.got_and_flags & ~1ULL};
+				if (gslot != 0ULL && ro + 4ULL <= sec_size) [[likely]]
 				{
-					::std::int64_t const pg{((static_cast<::std::int64_t>(le.pc_va) + A) & ~0xFFFLL) - (P & ~0xFFFLL)};
-					auto const imm{static_cast<::std::uint32_t>(pg >> 12)};
-					::std::uint32_t insn{read_le<::std::uint32_t>(loc)};
-					insn &= 0x9F00001Fu;
-					insn |= ((imm & 3u) << 29u) | (((imm >> 2u) & 0x7FFFFu) << 5u);
+					write_le<::std::uint32_t>(
+						loc, patch_arm64_adrp_word(read_le<::std::uint32_t>(loc), static_cast<::std::int64_t>(gslot) + A, P));
+					return;
+				}
+				break;
+			}
+			case 312u: // R_AARCH64_LD64_GOT_LO12_NC
+			{
+				::std::uint64_t const gslot{le.got_and_flags & ~1ULL};
+				if (gslot != 0ULL && ro + 4ULL <= sec_size) [[likely]]
+				{
+					auto const imm12{(static_cast<::std::uint32_t>(static_cast<::std::int64_t>(gslot) + A) & 0xFFFu) >> 3u};
+					::std::uint32_t const insn{(read_le<::std::uint32_t>(loc) & 0xFFC003FFu) | (imm12 << 10u)};
 					write_le<::std::uint32_t>(loc, insn);
 					return;
 				}
 				break;
-			case 277u: // R_AARCH64_ADD_ABS_LO12_NC
-				if (ro + 4ULL <= sec_size) [[likely]]
-				{
-					auto const imm12{static_cast<::std::uint32_t>(static_cast<::std::int64_t>(le.abs_va) + A) & 0xFFFu};
-					::std::uint32_t insn{read_le<::std::uint32_t>(loc)};
-					insn = (insn & 0xFFC003FFu) | (imm12 << 10u);
-					write_le<::std::uint32_t>(loc, insn);
-					return;
-				}
-				break;
-			case 286u: // R_AARCH64_LDST64_ABS_LO12_NC
-				if (ro + 4ULL <= sec_size) [[likely]]
-				{
-					auto const imm12{(static_cast<::std::uint32_t>(static_cast<::std::int64_t>(le.abs_va) + A) & 0xFFFu) >> 3u};
-					::std::uint32_t insn{read_le<::std::uint32_t>(loc)};
-					insn = (insn & 0xFFC003FFu) | (imm12 << 10u);
-					write_le<::std::uint32_t>(loc, insn);
-					return;
-				}
-				break;
+			}
 			default:
 				break;
 			}
@@ -755,16 +844,147 @@ inline void apply_elf_arm64_relocs_dwl_simd(
 	};
 
 #if (defined(__GNUC__) || defined(__clang__)) && (FAST_LD_SIMD_WIDTH_BITS >= 128)
-	// 2-wide / 4-wide SIMD batch for `R_AARCH64_ABS64 (257)` & `R_AARCH64_CALL26/JUMP26 (282/283)` across NEON/SSE2/AVX2/AVX-512!
 	v2i64 const v2_sec_va{static_cast<::std::int64_t>(sec_va), static_cast<::std::int64_t>(sec_va)};
 	while (i + 2u <= nrels)
 	{
+		// 4-wide dual-NEON / SSE / AVX batch for consecutive `CALL26`/`JUMP26` (282/283) or `PREL32` (261)!
+		if (i + 4u <= nrels)
+		{
+			NormReloc const &q0{rels[i]};
+			NormReloc const &q1{rels[i + 1u]};
+			NormReloc const &q2{rels[i + 2u]};
+			NormReloc const &q3{rels[i + 3u]};
+			if (q0.r_offset >= r_offset_sub && q1.r_offset >= r_offset_sub &&
+				q2.r_offset >= r_offset_sub && q3.r_offset >= r_offset_sub &&
+				q0.r_sym < lut_size && q1.r_sym < lut_size &&
+				q2.r_sym < lut_size && q3.r_sym < lut_size) [[likely]]
+			{
+				::std::uint64_t const o0{q0.r_offset - r_offset_sub};
+				::std::uint64_t const o1{q1.r_offset - r_offset_sub};
+				::std::uint64_t const o2{q2.r_offset - r_offset_sub};
+				::std::uint64_t const o3{q3.r_offset - r_offset_sub};
+				if ((q0.r_type == 282u || q0.r_type == 283u) && (q1.r_type == 282u || q1.r_type == 283u) &&
+					(q2.r_type == 282u || q2.r_type == 283u) && (q3.r_type == 282u || q3.r_type == 283u) &&
+					o0 + 4ULL <= sec_size && o1 + 4ULL <= sec_size && o2 + 4ULL <= sec_size && o3 + 4ULL <= sec_size &&
+					o0 != o1 && o1 != o2 && o2 != o3 && o0 != o2 && o0 != o3 && o1 != o3)
+				{
+					v2i64 const vs0{static_cast<::std::int64_t>(lut[q0.r_sym].plt_va), static_cast<::std::int64_t>(lut[q1.r_sym].plt_va)};
+					v2i64 const vs1{static_cast<::std::int64_t>(lut[q2.r_sym].plt_va), static_cast<::std::int64_t>(lut[q3.r_sym].plt_va)};
+					v2i64 const va0{q0.r_addend, q1.r_addend};
+					v2i64 const va1{q2.r_addend, q3.r_addend};
+					v2i64 const vo0{static_cast<::std::int64_t>(o0), static_cast<::std::int64_t>(o1)};
+					v2i64 const vo1{static_cast<::std::int64_t>(o2), static_cast<::std::int64_t>(o3)};
+					v2i64 const vd0{((vs0 + va0) - (v2_sec_va + vo0)) >> 2};
+					v2i64 const vd1{((vs1 + va1) - (v2_sec_va + vo1)) >> 2};
+					v4u32 const vn{__builtin_shufflevector(
+									   __builtin_convertvector(reinterpret_cast<v2u64>(vd0), v2u32),
+									   __builtin_convertvector(reinterpret_cast<v2u64>(vd1), v2u32),
+									   0, 1, 2, 3) &
+								   0x03FFFFFFu};
+					v4u32 const vorig{read_le<::std::uint32_t>(u + o0), read_le<::std::uint32_t>(u + o1),
+									  read_le<::std::uint32_t>(u + o2), read_le<::std::uint32_t>(u + o3)};
+					v4u32 const vpatched{(vorig & 0xFC000000u) | vn};
+					alignas(16)::std::uint32_t out4[4];
+					__builtin_memcpy(out4, __builtin_addressof(vpatched), 16u);
+					write_le<::std::uint32_t>(u + o0, out4[0]);
+					write_le<::std::uint32_t>(u + o1, out4[1]);
+					write_le<::std::uint32_t>(u + o2, out4[2]);
+					write_le<::std::uint32_t>(u + o3, out4[3]);
+					i += 4u;
+					continue;
+				}
+				if (q0.r_type == 261u && q1.r_type == 261u && q2.r_type == 261u && q3.r_type == 261u &&
+					o0 + 4ULL <= sec_size && o1 + 4ULL <= sec_size && o2 + 4ULL <= sec_size && o3 + 4ULL <= sec_size)
+				{
+					v2i64 const vs0{static_cast<::std::int64_t>(lut[q0.r_sym].pc_va), static_cast<::std::int64_t>(lut[q1.r_sym].pc_va)};
+					v2i64 const vs1{static_cast<::std::int64_t>(lut[q2.r_sym].pc_va), static_cast<::std::int64_t>(lut[q3.r_sym].pc_va)};
+					v2i64 const va0{q0.r_addend, q1.r_addend};
+					v2i64 const va1{q2.r_addend, q3.r_addend};
+					v2i64 const vo0{static_cast<::std::int64_t>(o0), static_cast<::std::int64_t>(o1)};
+					v2i64 const vo1{static_cast<::std::int64_t>(o2), static_cast<::std::int64_t>(o3)};
+					v4i32 const vr{__builtin_shufflevector(
+						__builtin_convertvector((vs0 + va0) - (v2_sec_va + vo0), v2i32),
+						__builtin_convertvector((vs1 + va1) - (v2_sec_va + vo1), v2i32),
+						0, 1, 2, 3)};
+					alignas(16)::std::int32_t out4[4];
+					__builtin_memcpy(out4, __builtin_addressof(vr), 16u);
+					write_le<::std::int32_t>(u + o0, out4[0]);
+					write_le<::std::int32_t>(u + o1, out4[1]);
+					write_le<::std::int32_t>(u + o2, out4[2]);
+					write_le<::std::int32_t>(u + o3, out4[3]);
+					i += 4u;
+					continue;
+				}
+			}
+		}
+
 		NormReloc const &r0{rels[i]};
 		NormReloc const &r1{rels[i + 1u]};
 		if (r0.r_offset >= r_offset_sub && r1.r_offset >= r_offset_sub) [[likely]]
 		{
 			::std::uint64_t const ro0{r0.r_offset - r_offset_sub};
 			::std::uint64_t const ro1{r1.r_offset - r_offset_sub};
+
+			// Fused 64-bit `(ADRP + ADD/LDR)` & `(ADR_GOT_PAGE + LD64_GOT_LO12_NC)` adjacent instruction pair fast-path!
+			if (ro1 == ro0 + 4ULL && ro0 + 8ULL <= sec_size &&
+				r0.r_sym == r1.r_sym && r0.r_sym < lut_size && r0.r_addend == r1.r_addend)
+			{
+				if (r0.r_type == 275u && (r1.r_type == 277u || r1.r_type == 286u))
+				{
+					auto const &le{lut[r0.r_sym]};
+					::std::int64_t const A{r0.r_addend};
+					::std::uint64_t const pair64{read_le<::std::uint64_t>(u + ro0)};
+					::std::uint32_t const lo32{patch_arm64_adrp_word(
+						static_cast<::std::uint32_t>(pair64),
+						static_cast<::std::int64_t>(le.pc_va) + A,
+						static_cast<::std::int64_t>(sec_va + ro0))};
+					unsigned const sh{(r1.r_type == 286u) ? 3u : 0u};
+					::std::uint32_t const imm12{
+						(static_cast<::std::uint32_t>(static_cast<::std::int64_t>(le.abs_va) + A) & 0xFFFu) >> sh};
+					::std::uint32_t const hi32{
+						(static_cast<::std::uint32_t>(pair64 >> 32u) & 0xFFC003FFu) | (imm12 << 10u)};
+					write_le<::std::uint64_t>(u + ro0, static_cast<::std::uint64_t>(lo32) | (static_cast<::std::uint64_t>(hi32) << 32u));
+					i += 2u;
+					continue;
+				}
+				if (r0.r_type == 311u && r1.r_type == 312u && r0.r_addend == 0)
+				{
+					auto const &le{lut[r0.r_sym]};
+					::std::uint64_t const gslot{le.got_and_flags & ~1ULL};
+					bool const is_fixed{(le.got_and_flags & 1ULL) != 0ULL};
+					::std::uint64_t const pair64{read_le<::std::uint64_t>(u + ro0)};
+					auto const raw_lo{static_cast<::std::uint32_t>(pair64)};
+					auto const raw_hi{static_cast<::std::uint32_t>(pair64 >> 32u)};
+					::std::int64_t const P0{static_cast<::std::int64_t>(sec_va + ro0)};
+					::std::uint32_t const rd{raw_lo & 0x1Fu};
+					if (is_fixed && rd < 31u && ((raw_hi & 0xFFC00000u) == 0xF9400000u) &&
+						((raw_hi >> 5u) & 0x1Fu) == rd && (raw_hi & 0x1Fu) == rd)
+					{
+						::std::int64_t const sym_va{static_cast<::std::int64_t>(le.abs_va)};
+						::std::int64_t const pg{((sym_va & ~0xFFFLL) - (P0 & ~0xFFFLL)) >> 12};
+						if (check_signed_range<21u>(pg)) [[likely]]
+						{
+							auto const imm{static_cast<::std::uint32_t>(pg)};
+							::std::uint32_t const lo32{(raw_lo & 0x9F00001Fu) | ((imm & 3u) << 29u) | (((imm >> 2u) & 0x7FFFFu) << 5u)};
+							::std::uint32_t const hi32{
+								0x91000000u | ((static_cast<::std::uint32_t>(sym_va) & 0xFFFu) << 10u) | (rd << 5u) | rd};
+							write_le<::std::uint64_t>(u + ro0, static_cast<::std::uint64_t>(lo32) | (static_cast<::std::uint64_t>(hi32) << 32u));
+							i += 2u;
+							continue;
+						}
+					}
+					if (gslot != 0ULL) [[likely]]
+					{
+						::std::uint32_t const lo32{patch_arm64_adrp_word(raw_lo, static_cast<::std::int64_t>(gslot), P0)};
+						::std::uint32_t const imm12{static_cast<::std::uint32_t>((gslot & 0xFFFULL) >> 3u)};
+						::std::uint32_t const hi32{(raw_hi & 0xFFC003FFu) | (imm12 << 10u)};
+						write_le<::std::uint64_t>(u + ro0, static_cast<::std::uint64_t>(lo32) | (static_cast<::std::uint64_t>(hi32) << 32u));
+						i += 2u;
+						continue;
+					}
+				}
+			}
+
 			if (r0.r_type == 257u && r1.r_type == 257u &&
 				r0.r_sym < lut_size && r1.r_sym < lut_size &&
 				ro0 + 8ULL <= sec_size && ro1 + 8ULL <= sec_size)

@@ -217,9 +217,9 @@ inline constexpr char const *liblto_default_candidates[]{
 	"libLTO.dll",
 #elif defined(__APPLE__)
 	"libLTO.dylib",
-	"/Library/Developer/CommandLineTools/usr/lib/libLTO.dylib",
 	"/opt/homebrew/opt/llvm/lib/libLTO.dylib",
 	"/usr/local/opt/llvm/lib/libLTO.dylib",
+	"/Library/Developer/CommandLineTools/usr/lib/libLTO.dylib",
 #else
 	"/home/macromodel/Documents/tool-chain/x86_64-linux-gnu-llvm/lib/libLTO.so",
 	"libLTO.so",
@@ -238,6 +238,41 @@ inline constexpr char const *liblto_default_candidates[]{
 	"/usr/local/lib/libLTO.so",
 #endif
 };
+
+#if !defined(_WIN32)
+void collect_path_liblto_candidates(::fast_ld::core::fld_vec<::fast_ld::core::fld_string> &out) noexcept
+{
+	char const *path_env{::std::getenv("PATH")};
+	if (path_env == nullptr || path_env[0] == '\0')
+	{
+		return;
+	}
+#if defined(__APPLE__)
+	constexpr ::std::string_view rel_lto{"/../lib/libLTO.dylib"};
+#else
+	constexpr ::std::string_view rel_lto{"/../lib/libLTO.so"};
+#endif
+	::std::string_view sv{path_env, ::std::strlen(path_env)};
+	::std::size_t pos{};
+	while (pos < sv.size() && out.size() < 8u)
+	{
+		::std::size_t const sep{sv.find(':', pos)};
+		::std::string_view const dir{(sep == ::std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, sep - pos)};
+		pos = (sep == ::std::string_view::npos) ? sv.size() : (sep + 1u);
+		if (dir.empty() || dir == "/usr/bin" || dir == "/bin")
+		{
+			continue;
+		}
+		auto cand{::fast_io::concat_fast_io(dir, rel_lto)};
+		if (::access(cand.c_str(), R_OK) == 0)
+		{
+			::fast_ld::core::fld_string s{cand.data(), cand.data() + cand.size()};
+			s.push_back('\0');
+			out.push_back(::std::move(s));
+		}
+	}
+}
+#endif
 
 [[nodiscard]] liblto_vtable const *load_liblto(::std::string_view explicit_path) noexcept
 {
@@ -280,6 +315,25 @@ inline constexpr char const *liblto_default_candidates[]{
 			}
 		}
 	}
+#if !defined(_WIN32)
+	{
+		::fast_ld::core::fld_vec<::fast_ld::core::fld_string> path_cands{};
+		collect_path_liblto_candidates(path_cands);
+		for (auto const &pc : path_cands)
+		{
+			if (st.count >= 16u)
+			{
+				break;
+			}
+			if (void *h{dyn_open(pc.data())}; h != nullptr && populate_liblto_vtable(h, st.vts[st.count]))
+			{
+				auto const *res{__builtin_addressof(st.vts[st.count++])};
+				st.active.store(res, ::std::memory_order_release);
+				return res;
+			}
+		}
+	}
+#endif
 	for (char const *c : liblto_default_candidates)
 	{
 		if (st.count >= 16u)
@@ -320,35 +374,28 @@ inline constexpr char const *liblto_default_candidates[]{
 			return winner;
 		}
 	}
-	// 2. Lazily probe remaining candidates one-by-one and stop IMMEDIATELY on first match (zero redundant dlopen!):
-	for (char const *c : liblto_default_candidates)
-	{
+	// 2. Lazily probe PATH-discovered & remaining default candidates one-by-one and stop IMMEDIATELY on first match:
+	auto try_open_and_probe = [&](char const *c) noexcept -> liblto_vtable const * {
 		if (st.count >= 16u)
 		{
-			break;
+			return nullptr;
 		}
 		void *h{dyn_open(c)};
 		if (h == nullptr)
 		{
-			continue;
+			return nullptr;
 		}
-		bool dup_handle{};
 		for (::std::size_t i{}; i != st.count; ++i)
 		{
 			if (st.vts[i].handle == h)
 			{
-				dup_handle = true;
-				break;
+				return nullptr;
 			}
-		}
-		if (dup_handle)
-		{
-			continue;
 		}
 		::std::size_t const slot_idx{st.count++};
 		if (!populate_liblto_vtable(h, st.vts[slot_idx]) || st.vts[slot_idx].module_create_in_local_context == nullptr)
 		{
-			continue;
+			return nullptr;
 		}
 		if (lto_module_t m{st.vts[slot_idx].module_create_in_local_context(data, size, id_cstr)}; m != nullptr)
 		{
@@ -356,6 +403,27 @@ inline constexpr char const *liblto_default_candidates[]{
 			auto const *winner{__builtin_addressof(st.vts[slot_idx])};
 			st.active.store(winner, ::std::memory_order_release);
 			return winner;
+		}
+		return nullptr;
+	};
+#if !defined(_WIN32)
+	{
+		::fast_ld::core::fld_vec<::fast_ld::core::fld_string> path_cands{};
+		collect_path_liblto_candidates(path_cands);
+		for (auto const &pc : path_cands)
+		{
+			if (auto const *w{try_open_and_probe(pc.data())}; w != nullptr)
+			{
+				return w;
+			}
+		}
+	}
+#endif
+	for (char const *c : liblto_default_candidates)
+	{
+		if (auto const *w{try_open_and_probe(c)}; w != nullptr)
+		{
+			return w;
 		}
 	}
 	return nullptr;

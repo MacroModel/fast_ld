@@ -29,6 +29,8 @@ namespace
 		::std::strcmp(base, "ld.gold") == 0 ||
 		::std::strcmp(base, "ld.lld") == 0 ||
 		::std::strcmp(base, "ld.fld") == 0 ||
+		::std::strcmp(base, "ld64.lld") == 0 ||
+		::std::strcmp(base, "ld64.fld") == 0 ||
 		::std::strcmp(base, "real-ld") == 0 ||
 		::std::strcmp(base, "collect-ld") == 0)
 	{
@@ -54,6 +56,7 @@ namespace
 	return (fld_path != nullptr && fld_path[0] != '\0') ? fld_path : orig;
 }
 
+#if !defined(__APPLE__)
 [[nodiscard]] int count_va_args(char const *first, va_list ap_in) noexcept
 {
 	int argc{};
@@ -70,8 +73,70 @@ namespace
 	}
 	return argc;
 }
+#endif
 
 } // namespace
+
+#if defined(__APPLE__)
+
+namespace
+{
+
+struct dyld_interpose_tuple
+{
+	void const *replacement;
+	void const *replacee;
+};
+
+int fld_interpose_execve(char const *pathname, char *const argv[], char *const envp[])
+{
+	return ::execve(resolve_fld_target(pathname), argv, envp);
+}
+
+int fld_interpose_execv(char const *pathname, char *const argv[])
+{
+	return ::execv(resolve_fld_target(pathname), argv);
+}
+
+int fld_interpose_execvp(char const *file, char *const argv[])
+{
+	return ::execvp(resolve_fld_target(file), argv);
+}
+
+int fld_interpose_posix_spawn(
+	pid_t *pid,
+	char const *path,
+	posix_spawn_file_actions_t const *file_actions,
+	posix_spawnattr_t const *attrp,
+	char *const argv[],
+	char *const envp[])
+{
+	return ::posix_spawn(pid, resolve_fld_target(path), file_actions, attrp, argv, envp);
+}
+
+int fld_interpose_posix_spawnp(
+	pid_t *pid,
+	char const *file,
+	posix_spawn_file_actions_t const *file_actions,
+	posix_spawnattr_t const *attrp,
+	char *const argv[],
+	char *const envp[])
+{
+	return ::posix_spawnp(pid, resolve_fld_target(file), file_actions, attrp, argv, envp);
+}
+
+[[gnu::used, gnu::section("__DATA,__interpose")]]
+dyld_interpose_tuple const fld_dyld_interposers[]{
+	{reinterpret_cast<void const *>(&fld_interpose_execve), reinterpret_cast<void const *>(&::execve)},
+	{reinterpret_cast<void const *>(&fld_interpose_execv), reinterpret_cast<void const *>(&::execv)},
+	{reinterpret_cast<void const *>(&fld_interpose_execvp), reinterpret_cast<void const *>(&::execvp)},
+	{reinterpret_cast<void const *>(&fld_interpose_posix_spawn), reinterpret_cast<void const *>(&::posix_spawn)},
+	{reinterpret_cast<void const *>(&fld_interpose_posix_spawnp), reinterpret_cast<void const *>(&::posix_spawnp)},
+};
+
+} // namespace
+
+#else
 
 extern "C"
 {
@@ -167,4 +232,6 @@ extern "C"
 	}
 
 } // extern "C"
+
+#endif
 #endif

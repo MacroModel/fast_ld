@@ -222,6 +222,7 @@ struct elf_object_file
 	::std::size_t raw_size{};
 	::std::uint32_t e_flags{};
 	::std::uint32_t first_global_sym{};
+	::std::uint32_t lazy_total_globals{};
 	bool is_lazy{};
 	bool full_parsed{};
 	bool has_gnu_lto_sections{};
@@ -799,7 +800,6 @@ template <elf_machine_target Target>
 	if (symtab_sec != 0xFFFFFFFFu)
 	{
 		elf_input_section const &st_sec{obj.sections[symtab_sec]};
-		st_sec.alive.load(::std::memory_order_relaxed);
 		obj.sections[symtab_sec].alive.store(false, ::std::memory_order_relaxed);
 		obj.first_global_sym = st_sec.sh_info;
 
@@ -1176,6 +1176,7 @@ template <elf_machine_target Target>
 		auto const *syms{reinterpret_cast<Sym const *>(obj.raw_data + sym_off)};
 		::std::size_t const nsyms{static_cast<::std::size_t>(sym_sz / sizeof(Sym))};
 		::std::size_t const first_glob{sh.sh_info < nsyms ? static_cast<::std::size_t>(sh.sh_info) : 1u};
+		obj.lazy_total_globals = static_cast<::std::uint32_t>(nsyms > first_glob ? (nsyms - first_glob) : 0u);
 
 		::std::size_t def_cnt{};
 		for (::std::size_t si{first_glob}; si < nsyms; ++si)

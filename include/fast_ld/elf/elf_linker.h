@@ -209,7 +209,7 @@ template <elf_machine_target Target>
 		return false;
 	}
 
-	::std::size_t const initial_mapped_obj_count{objects.size()};
+	[[maybe_unused]] ::std::size_t const initial_mapped_obj_count{objects.size()};
 	// Detect GCC GIMPLE `-flto` objects (`.gnu.lto_*` sections) when `-plugin liblto_plugin.so` was passed:
 	bool has_any_gnu_lto{};
 	if (!cfg.lto.plugin_path.empty())
@@ -261,13 +261,22 @@ template <elf_machine_target Target>
 		}
 	}
 
-	// Size concurrent symbol table tightly over actual live `.o` + bitcode globals (never pre-inserting unused DSO or lazy archive symbols)!
+	// Size concurrent symbol table tightly over actual live `.o` + lazy `.a` upper bound + bitcode globals (never pre-inserting unused DSO symbols)!
 	::std::size_t raw_obj_globals{cfg.force_undefined.size() + merged_script.extern_undefs.size()};
+	::std::size_t lazy_obj_globals{};
 	for (::std::size_t oi{}; oi != objects.size(); ++oi)
 	{
 		auto const &o{objects[oi]};
 		if (!o.alive.load(::std::memory_order_relaxed))
 		{
+			if (oi < gnu_lto_claimed.size() && gnu_lto_claimed[oi])
+			{
+				lazy_obj_globals += gnu_lto_syms[oi].size();
+			}
+			else
+			{
+				lazy_obj_globals += o.lazy_total_globals;
+			}
 			continue;
 		}
 		if (oi < gnu_lto_claimed.size() && gnu_lto_claimed[oi])
@@ -321,7 +330,8 @@ template <elf_machine_target Target>
 		}
 	}
 
-	::std::size_t const est_syms{(raw_obj_globals < 64u ? 64u : raw_obj_globals) + 32u};
+	::std::size_t const total_obj_sym_bound{raw_obj_globals + lazy_obj_globals};
+	::std::size_t const est_syms{(total_obj_sym_bound < 64u ? 64u : total_obj_sym_bound) + 32u};
 	elf_symtab_t symtab{est_syms};
 
 	auto get_global_slot = [&](local_or_global_sym_ref const &ls) noexcept -> elf_sym_slot_t * {
@@ -347,8 +357,12 @@ template <elf_machine_target Target>
 	{
 		::std::atomic<::std::uint64_t> winner{~::std::uint64_t{0}};
 	};
-	::fast_ld::core::concurrent_symbol_table<comdat_winner_payload> comdat_tab{
-		objects.size() * 16u + 64u};
+	::std::size_t est_comdats{64u};
+	for (auto const &o : objects)
+	{
+		est_comdats += o.alive.load(::std::memory_order_relaxed) ? (o.comdat_groups.size() + 4u) : 16u;
+	}
+	::fast_ld::core::concurrent_symbol_table<comdat_winner_payload> comdat_tab{est_comdats};
 
 	auto activate_object_comdats = [&](elf_object_file &obj) noexcept {
 		for (::std::size_t gi{}; gi != obj.comdat_groups.size(); ++gi)
@@ -4878,6 +4892,7 @@ template <elf_machine_target Target>
 						le.abs_va = sva;
 						le.pc_va = sva;
 						le.plt_va = sva;
+						le.got_and_flags = 1ULL;
 					}
 					else if (elf_sym_slot_t const *slot{get_global_slot(ls)}; slot != nullptr)
 					{
@@ -4885,6 +4900,7 @@ template <elf_machine_target Target>
 						bool const preempt{is_sym_preemptible(pl)};
 						bool const is_ifunc{pl.st_type == STT_GNU_IFUNC_V &&
 											(pl.origin == sym_origin_tier::strong_obj || pl.origin == sym_origin_tier::weak_obj)};
+						bool const is_fixed{!preempt && !is_ifunc && pl.origin != sym_origin_tier::undefined};
 						::std::uint64_t const base_s{pl.value};
 						::std::uint64_t const plt_s{
 							(pl.plt_idx != 0xFFFFFFFFu)
@@ -4893,7 +4909,9 @@ template <elf_machine_target Target>
 						le.abs_va = (is_ifunc && pl.plt_idx != 0xFFFFFFFFu) ? plt_s : base_s;
 						le.pc_va = ((preempt || is_ifunc) && pl.plt_idx != 0xFFFFFFFFu) ? plt_s : base_s;
 						le.plt_va = plt_s;
-						le.got_slot_va = (pl.got_idx != 0xFFFFFFFFu) ? (got_va + static_cast<::std::uint64_t>(pl.got_idx) * WordSz) : 0ULL;
+						::std::uint64_t const gslot_va{
+							(pl.got_idx != 0xFFFFFFFFu) ? (got_va + static_cast<::std::uint64_t>(pl.got_idx) * WordSz) : 0ULL};
+						le.got_and_flags = (gslot_va & ~1ULL) | (is_fixed ? 1ULL : 0ULL);
 					}
 					lut[si] = le;
 				}
