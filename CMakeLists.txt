@@ -1,0 +1,111 @@
+cmake_minimum_required(VERSION 3.20)
+project(fast_ld VERSION 1.0.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(FAST_LD_NATIVE_ARCH "Enable -march=native for maximum host SIMD throughput" ON)
+option(FAST_LD_ENABLE_ASAN "Enable AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
+option(FAST_LD_STATIC_RUNTIME "Statically link libstdc++ and libgcc for portable Linux release binaries" OFF)
+
+add_library(fast_ld_api INTERFACE)
+target_include_directories(fast_ld_api INTERFACE
+	"${CMAKE_CURRENT_SOURCE_DIR}/include"
+	"${CMAKE_CURRENT_SOURCE_DIR}/include/fast_io"
+)
+
+find_package(Threads REQUIRED)
+target_link_libraries(fast_ld_api INTERFACE Threads::Threads ${CMAKE_DL_LIBS})
+
+set(FAST_LD_SOURCES
+	src/fast_ld/lto_engine.cc
+	src/fast_ld/elf_x86_64.cc
+	src/fast_ld/elf_i386.cc
+	src/fast_ld/elf_arm64.cc
+	src/fast_ld/elf_arm32.cc
+	src/fast_ld/elf_riscv.cc
+	src/fast_ld/elf_loongarch.cc
+	src/fast_ld/elf_ppc.cc
+	src/fast_ld/elf_other_isas.cc
+	src/fast_ld/wasm_targets.cc
+	src/fast_ld/coff_targets.cc
+	src/fast_ld/macho_targets.cc
+	src/fast_ld/aout_targets.cc
+)
+
+add_library(fast_ld_lib STATIC ${FAST_LD_SOURCES})
+target_link_libraries(fast_ld_lib PUBLIC fast_ld_api)
+
+add_executable(fld src/fast_ld/main.cc)
+target_link_libraries(fld PRIVATE fast_ld_lib)
+
+foreach(tgt fast_ld_lib fld)
+	if(MSVC)
+		target_compile_options(${tgt} PRIVATE /EHsc /W3 /O2)
+	else()
+		target_compile_options(${tgt} PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
+		if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
+			target_compile_options(${tgt} PRIVATE -O3 -fno-semantic-interposition -ffunction-sections -fdata-sections)
+			if(FAST_LD_NATIVE_ARCH)
+				target_compile_options(${tgt} PRIVATE -march=native)
+			endif()
+		endif()
+		if(FAST_LD_ENABLE_ASAN)
+			target_compile_options(${tgt} PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=all -g)
+			target_link_options(${tgt} PRIVATE -fsanitize=address,undefined)
+		endif()
+	endif()
+endforeach()
+
+if(FAST_LD_STATIC_RUNTIME AND NOT MSVC AND NOT APPLE)
+	target_link_options(fld PRIVATE -static-libstdc++ -static-libgcc)
+endif()
+
+if(NOT WIN32)
+	# Build `fld-wrapper.so` LD_PRELOAD interposer for `fld -run <command>` (never sanitize wrapper injected into foreign binaries!)
+	add_library(fld-wrapper SHARED src/fast_ld/fld_wrapper.cc)
+	set_target_properties(fld-wrapper PROPERTIES PREFIX "" OUTPUT_NAME "fld-wrapper")
+	target_compile_options(fld-wrapper PRIVATE -O2 -Wall -Wextra -Wpedantic)
+	target_link_libraries(fld-wrapper PRIVATE ${CMAKE_DL_LIBS})
+
+	# 1. Flat build-dir multi-call symlinks:
+	foreach(alias fast_ld ld ld.fld lld ld.lld ld64.lld ld64.fld wasm-ld lld-link fld-link ld.aout)
+		add_custom_command(TARGET fld POST_BUILD
+			COMMAND ${CMAKE_COMMAND} -E create_symlink fld "$<TARGET_FILE_DIR:fld>/${alias}"
+			VERBATIM
+		)
+	endforeach()
+
+	# 2. Ready-to-use Drop-In `lld` Replacement Prefix (`<build>/replace_lld/bin/{ld,lld,ld.lld,ld64.lld,lld-link,wasm-ld,ld.aout}`)
+	# 3. Ready-to-use Drop-In `fld` Replacement Prefix (`<build>/replace_fld/{bin,lib/fld,libexec/fld}`)
+	add_custom_command(TARGET fld POST_BUILD
+		COMMAND ${CMAKE_COMMAND} -E make_directory
+			"$<TARGET_FILE_DIR:fld>/replace_lld/bin"
+			"$<TARGET_FILE_DIR:fld>/replace_fld/bin"
+			"$<TARGET_FILE_DIR:fld>/replace_fld/lib/fld"
+			"$<TARGET_FILE_DIR:fld>/replace_fld/libexec/fld"
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:fld>" "$<TARGET_FILE_DIR:fld>/replace_lld/bin/lld"
+		COMMAND ${CMAKE_COMMAND} -E create_symlink lld "$<TARGET_FILE_DIR:fld>/replace_lld/bin/ld.lld"
+		COMMAND ${CMAKE_COMMAND} -E create_symlink lld "$<TARGET_FILE_DIR:fld>/replace_lld/bin/ld"
+		COMMAND ${CMAKE_COMMAND} -E create_symlink lld "$<TARGET_FILE_DIR:fld>/replace_lld/bin/ld64.lld"
+		COMMAND ${CMAKE_COMMAND} -E create_symlink lld "$<TARGET_FILE_DIR:fld>/replace_lld/bin/lld-link"
+		COMMAND ${CMAKE_COMMAND} -E create_symlink lld "$<TARGET_FILE_DIR:fld>/replace_lld/bin/wasm-ld"
+		COMMAND ${CMAKE_COMMAND} -E create_symlink lld "$<TARGET_FILE_DIR:fld>/replace_lld/bin/ld.aout"
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:fld>" "$<TARGET_FILE_DIR:fld>/replace_fld/bin/fld"
+		COMMAND ${CMAKE_COMMAND} -E create_symlink fld "$<TARGET_FILE_DIR:fld>/replace_fld/bin/fast_ld"
+		COMMAND ${CMAKE_COMMAND} -E create_symlink fld "$<TARGET_FILE_DIR:fld>/replace_fld/bin/ld.fld"
+		COMMAND ${CMAKE_COMMAND} -E create_symlink fld "$<TARGET_FILE_DIR:fld>/replace_fld/bin/ld64.fld"
+		COMMAND ${CMAKE_COMMAND} -E create_symlink fld "$<TARGET_FILE_DIR:fld>/replace_fld/bin/fld-link"
+		COMMAND ${CMAKE_COMMAND} -E create_symlink fld "$<TARGET_FILE_DIR:fld>/replace_fld/bin/wasm-ld"
+		COMMAND ${CMAKE_COMMAND} -E create_symlink fld "$<TARGET_FILE_DIR:fld>/replace_fld/bin/ld"
+		COMMAND ${CMAKE_COMMAND} -E create_symlink fld "$<TARGET_FILE_DIR:fld>/replace_fld/bin/ld.aout"
+		COMMAND ${CMAKE_COMMAND} -E create_symlink ../../bin/fld "$<TARGET_FILE_DIR:fld>/replace_fld/libexec/fld/ld"
+		VERBATIM
+	)
+	add_custom_command(TARGET fld-wrapper POST_BUILD
+		COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:fld>/replace_fld/lib/fld"
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:fld-wrapper>" "$<TARGET_FILE_DIR:fld>/replace_fld/lib/fld/fld-wrapper.so"
+		VERBATIM
+	)
+endif()

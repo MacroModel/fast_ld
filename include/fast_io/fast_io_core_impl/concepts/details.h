@@ -1,0 +1,57 @@
+﻿#pragma once
+
+/*
+ * Internal witnesses used to validate protocol composition.
+ *
+ * Dummy streams and related helpers let concepts instantiate printable and
+ * buffer expressions without requiring a real device. They exist solely to
+ * prove structural compatibility among CPO families and must never be treated
+ * as run-time fallback devices or public IO entry points.
+ */
+
+namespace fast_io::details
+{
+
+template <::std::integral ch_type>
+struct dummy_buffer_output_stream
+{
+	using output_char_type = ch_type;
+};
+
+template <::std::integral char_type>
+inline constexpr dummy_buffer_output_stream<char_type>
+output_stream_ref_define(dummy_buffer_output_stream<char_type>) noexcept
+{
+	return {};
+}
+
+template <::std::integral char_type>
+inline constexpr void write_all_overflow_define(dummy_buffer_output_stream<char_type>, char_type const *,
+												char_type const *) noexcept
+{
+}
+
+template <::std::integral char_type>
+inline constexpr char_type *obuffer_begin(dummy_buffer_output_stream<char_type>) noexcept
+{
+	return nullptr;
+}
+
+template <::std::integral char_type>
+inline constexpr char_type *obuffer_curr(dummy_buffer_output_stream<char_type>) noexcept
+{
+	return nullptr;
+}
+
+template <::std::integral char_type>
+inline constexpr char_type *obuffer_end(dummy_buffer_output_stream<char_type>) noexcept
+{
+	return nullptr;
+}
+
+template <::std::integral char_type>
+inline constexpr void obuffer_set_curr(dummy_buffer_output_stream<char_type>, char_type *) noexcept
+{
+}
+
+} // namespace fast_io::details

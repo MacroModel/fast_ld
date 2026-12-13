@@ -1,0 +1,489 @@
+﻿#pragma once
+
+namespace fast_io
+{
+template <typename T, typename Mutex>
+	requires requires(Mutex &&m) {
+		m.lock();
+		m.unlock();
+		m.try_lock();
+	}
+struct basic_general_io_lockable_nonmovable
+{
+	using mutex_type = Mutex;
+	using unlocked_handle_type = T;
+#ifndef __INTELLISENSE__
+#if __has_cpp_attribute(msvc::no_unique_address)
+	[[msvc::no_unique_address]]
+#elif __has_cpp_attribute(no_unique_address) >= 201803
+	[[no_unique_address]]
+#endif
+#endif
+	T handle;
+#ifndef __INTELLISENSE__
+#if __has_cpp_attribute(msvc::no_unique_address)
+	[[msvc::no_unique_address]]
+#elif __has_cpp_attribute(no_unique_address) >= 201803
+	[[no_unique_address]]
+#endif
+#endif
+	mutex_type mutex;
+
+	template <typename... Args>
+		requires ::std::constructible_from<T, Args...>
+	inline explicit constexpr basic_general_io_lockable_nonmovable(Args &&...args)
+		: handle(::std::forward<Args>(args)...)
+	{
+	}
+
+	template <typename... Args>
+		requires(::std::constructible_from<T, Args...>)
+	inline constexpr void reopen(Args &&...args)
+	{
+		::fast_io::io_lock_guard guard(mutex);
+		if constexpr (requires() {
+						  handle.reopen(::std::forward<Args>(args)...);
+					  })
+		{
+			handle.reopen(::std::forward<Args>(args)...);
+		}
+		else
+		{
+			this->handle = T(::std::forward<Args>(args)...);
+		}
+	}
+
+	inline constexpr auto native_handle() noexcept(noexcept(handle.native_handle()))
+		requires(requires() { handle.native_handle(); })
+	{
+		return handle.native_handle();
+	}
+
+	inline constexpr void close() noexcept(noexcept(handle.close()))
+	{
+		::fast_io::io_lock_guard guard(mutex);
+		handle.close();
+	}
+};
+
+namespace details
+{
+template <typename T, typename Allocator>
+struct heap_typed_allocate_guard
+{
+	using value_type = T;
+	using native_handle_type = T *;
+	using allocator_type = Allocator;
+	using typed_allocator_type = ::fast_io::typed_generic_allocator_adapter<allocator_type, value_type>;
+	native_handle_type ptr;
+	inline explicit constexpr heap_typed_allocate_guard() noexcept
+		: ptr{typed_allocator_type::allocate(1)}
+	{
+	}
+	inline heap_typed_allocate_guard(heap_typed_allocate_guard const &) = delete;
+	inline heap_typed_allocate_guard &operator=(heap_typed_allocate_guard const &) = delete;
+	inline constexpr native_handle_type release() noexcept
+	{
+		auto temp{this->ptr};
+		this->ptr = nullptr;
+		return temp;
+	}
+	inline constexpr void clear() noexcept
+	{
+		typed_allocator_type::deallocate_n(this->ptr, 1);
+		this->ptr = nullptr;
+	}
+	inline constexpr ~heap_typed_allocate_guard()
+	{
+		clear();
+	}
+};
+
+} // namespace details
+
+namespace details
+{
+
+/// @brief Extracts one optional directional character type without coupling the opposite stream concept.
+/// @details A lockable output-only handle is not required to declare `input_char_type`, and conversely for an
+///          input-only handle. Substituting `void` for an absent direction keeps the observer layout unchanged while
+///          making that direction fail its existing `integral` character proof naturally. A joint I/O reference still
+///          requires both real aliases, so this helper cannot accidentally upgrade a one-way device to two-way I/O.
+template <typename T, typename = void>
+struct io_lockable_input_char
+{
+	using type = void;
+};
+
+template <typename T>
+struct io_lockable_input_char<T, ::std::void_t<typename T::input_char_type>>
+{
+	using type = typename T::input_char_type;
+};
+
+template <typename T, typename = void>
+struct io_lockable_output_char
+{
+	using type = void;
+};
+
+template <typename T>
+struct io_lockable_output_char<T, ::std::void_t<typename T::output_char_type>>
+{
+	using type = typename T::output_char_type;
+};
+
+} // namespace details
+
+template <typename T, typename Mutex>
+struct basic_general_io_lockable_ref
+{
+	using input_char_type = typename ::fast_io::details::io_lockable_input_char<T>::type;
+	using output_char_type = typename ::fast_io::details::io_lockable_output_char<T>::type;
+	using native_handle_type = basic_general_io_lockable_nonmovable<T, Mutex> *;
+	native_handle_type ptr{};
+};
+
+template <typename T, typename Mutex>
+	requires ::fast_io::operations::defines::has_output_or_io_stream_ref_define<T &>
+inline constexpr basic_general_io_lockable_ref<T, Mutex>
+output_stream_ref_define(::fast_io::basic_general_io_lockable_nonmovable<T, Mutex> &m) noexcept
+{
+	return {__builtin_addressof(m)};
+}
+
+template <typename T, typename Mutex>
+	requires ::fast_io::operations::defines::has_output_or_io_stream_ref_define<T &>
+inline constexpr basic_general_io_lockable_ref<T, Mutex>
+output_stream_ref_define(::fast_io::basic_general_io_lockable_ref<T, Mutex> m) noexcept
+{
+	return m;
+}
+
+template <typename T, typename Mutex>
+	requires ::fast_io::operations::defines::has_input_or_io_stream_ref_define<T &>
+inline constexpr basic_general_io_lockable_ref<T, Mutex>
+input_stream_ref_define(::fast_io::basic_general_io_lockable_nonmovable<T, Mutex> &m) noexcept
+{
+	return {__builtin_addressof(m)};
+}
+
+template <typename T, typename Mutex>
+	requires ::fast_io::operations::defines::has_input_or_io_stream_ref_define<T &>
+inline constexpr basic_general_io_lockable_ref<T, Mutex>
+input_stream_ref_define(::fast_io::basic_general_io_lockable_ref<T, Mutex> m) noexcept
+{
+	return m;
+}
+
+template <typename T, typename Mutex>
+	requires ::fast_io::operations::defines::has_io_stream_ref_define<T &>
+inline constexpr basic_general_io_lockable_ref<T, Mutex> io_stream_ref_define(::fast_io::basic_general_io_lockable_nonmovable<T, Mutex> &m) noexcept
+{
+	return {__builtin_addressof(m)};
+}
+
+template <typename T, typename Mutex>
+	requires ::fast_io::operations::defines::has_io_stream_ref_define<T &>
+inline constexpr basic_general_io_lockable_ref<T, Mutex> io_stream_ref_define(::fast_io::basic_general_io_lockable_ref<T, Mutex> m) noexcept
+{
+	return m;
+}
+
+/** @brief Authorizes a blocking request that acquires the mutex around the complete ordinary operation. */
+template <typename T, typename Mutex, bool Input>
+inline constexpr auto async_local_points_define(io_type_t<basic_general_io_lockable_ref<T, Mutex>>, ::std::bool_constant<Input>) noexcept
+{
+	return async::file_points<async::point_kind::opaque>{};
+}
+
+template <typename Mutex, typename Allocator>
+	requires ::std::default_initializable<Mutex>
+struct basic_general_mutex_movable
+{
+	using mutex_type = Mutex;
+	using allocator_type = Allocator;
+	using native_handle_type = mutex_type *;
+	mutex_type *pmutex{};
+
+private:
+	inline constexpr void construct_default() noexcept(::std::is_nothrow_default_constructible_v<mutex_type>)
+	{
+		::fast_io::details::heap_typed_allocate_guard<mutex_type, allocator_type> g;
+		::std::construct_at(g.ptr);
+		this->pmutex = g.release();
+	}
+
+public:
+	inline explicit constexpr basic_general_mutex_movable() noexcept(::std::is_nothrow_default_constructible_v<mutex_type>)
+	{
+		this->construct_default();
+	}
+
+	inline explicit constexpr basic_general_mutex_movable(::fast_io::for_overwrite_t) noexcept
+	{
+	}
+
+private:
+	inline constexpr void destroy() noexcept
+	{
+		if (this->pmutex) [[likely]]
+		{
+			::std::destroy_at(this->pmutex);
+		}
+		::fast_io::typed_generic_allocator_adapter<allocator_type, mutex_type>::deallocate_n(this->pmutex, 1);
+		this->pmutex = nullptr;
+	}
+
+public:
+	inline constexpr void close() noexcept
+	{
+		this->destroy();
+		this->pmutex = nullptr;
+	}
+	inline constexpr void reopen() noexcept(::std::is_nothrow_default_constructible_v<mutex_type>)
+	{
+		this->close();
+		this->construct_default();
+	}
+
+	inline constexpr native_handle_type release() noexcept
+	{
+		auto temp{this->pmutex};
+		this->pmutex = nullptr;
+		return temp;
+	}
+
+	inline basic_general_mutex_movable(basic_general_mutex_movable const &) = delete;
+	inline basic_general_mutex_movable &operator=(basic_general_mutex_movable const &) = delete;
+	inline constexpr basic_general_mutex_movable(basic_general_mutex_movable &&other) noexcept
+		: pmutex{other.pmutex}
+	{
+		other.pmutex = nullptr;
+	}
+	inline constexpr basic_general_mutex_movable &operator=(basic_general_mutex_movable &&other) noexcept
+	{
+		if (__builtin_addressof(other) == this) [[unlikely]]
+		{
+			return *this;
+		}
+		other.destroy();
+		this->pmutex = other.pmutex;
+		other.pmutex = nullptr;
+		return *this;
+	}
+
+	inline constexpr ~basic_general_mutex_movable()
+	{
+		this->destroy();
+	}
+	inline constexpr void lock() noexcept(noexcept(pmutex->lock()))
+	{
+		pmutex->lock();
+	}
+	inline constexpr bool try_lock() noexcept(noexcept(pmutex->try_lock()))
+	{
+		return pmutex->try_lock();
+	}
+	inline constexpr void unlock() noexcept
+	{
+		pmutex->unlock();
+	}
+	inline constexpr native_handle_type native_handle() const noexcept
+	{
+		return pmutex;
+	}
+};
+
+template <typename Mutex>
+struct basic_mutex_ref
+{
+	using mutex_type = Mutex;
+	using native_handle_type = mutex_type *;
+	mutex_type *pmutex{};
+	inline constexpr void lock() noexcept(noexcept(pmutex->lock()))
+	{
+		pmutex->lock();
+	}
+	inline constexpr bool try_lock() noexcept(noexcept(pmutex->try_lock()))
+	{
+		return pmutex->try_lock();
+	}
+	inline constexpr void unlock() noexcept
+	{
+		pmutex->unlock();
+	}
+	inline constexpr native_handle_type native_handle() const noexcept
+	{
+		return pmutex;
+	}
+};
+
+template <typename Mutex, typename Allocator>
+inline constexpr ::fast_io::basic_mutex_ref<Mutex> mutex_ref_define(::fast_io::basic_general_mutex_movable<Mutex, Allocator> &mtx) noexcept
+{
+	return {mtx.pmutex};
+}
+
+namespace operations::defines
+{
+
+template <typename T>
+concept has_mutex_ref_define = requires(T t) {
+	mutex_ref_define(t);
+};
+
+} // namespace operations::defines
+
+template <typename T, typename Mutex>
+inline constexpr decltype(auto) io_stream_mutex_ref_define(::fast_io::basic_general_io_lockable_ref<T, Mutex> mtx)
+{
+	if constexpr (::fast_io::operations::defines::has_mutex_ref_define<Mutex>)
+	{
+		return mutex_ref_define(mtx.ptr->mutex);
+	}
+	else
+	{
+		return ::fast_io::basic_mutex_ref<Mutex>{__builtin_addressof(mtx.ptr->mutex)};
+	}
+}
+
+template <typename T, typename Mutex>
+	requires ::fast_io::operations::defines::has_output_or_io_stream_ref_define<T &>
+inline constexpr decltype(auto) output_stream_unlocked_ref_define(::fast_io::basic_general_io_lockable_ref<T, Mutex> mtx)
+{
+	// The stored handle is a named lvalue, and directional normalization must preserve the same dedicated-or-joint
+	// fallback admitted by the outer lockable projection.
+	return ::fast_io::operations::output_stream_ref(mtx.ptr->handle);
+}
+
+template <typename T, typename Mutex>
+	requires ::fast_io::operations::defines::has_input_or_io_stream_ref_define<T &>
+inline constexpr decltype(auto) input_stream_unlocked_ref_define(::fast_io::basic_general_io_lockable_ref<T, Mutex> mtx)
+{
+	return ::fast_io::operations::input_stream_ref(mtx.ptr->handle);
+}
+
+template <typename T, typename Mutex>
+	requires ::fast_io::operations::defines::has_io_stream_ref_define<T &>
+inline constexpr decltype(auto) io_stream_unlocked_ref_define(::fast_io::basic_general_io_lockable_ref<T, Mutex> mtx)
+{
+	return io_stream_ref_define(mtx.ptr->handle);
+}
+
+namespace details
+{
+
+template <typename MutexRef>
+struct io_lockable_tx_raii_guard
+{
+	MutexRef mutex;
+
+	inline explicit constexpr io_lockable_tx_raii_guard(MutexRef m) noexcept(noexcept(m.lock()))
+		: mutex(m)
+	{
+		mutex.lock();
+	}
+	io_lockable_tx_raii_guard(io_lockable_tx_raii_guard const &) = delete;
+	io_lockable_tx_raii_guard &operator=(io_lockable_tx_raii_guard const &) = delete;
+	inline constexpr ~io_lockable_tx_raii_guard() noexcept
+	{
+		mutex.unlock();
+	}
+};
+
+template <typename T>
+using io_lockable_unlocked_out_obs_t =
+	::std::remove_cvref_t<decltype(::fast_io::operations::output_stream_ref(::std::declval<T &>()))>;
+
+} // namespace details
+
+template <typename T, typename Mutex>
+	requires(::fast_io::operations::defines::has_output_or_io_stream_ref_define<T &> &&
+			 ::fast_io::tx::durable_sync_device<::fast_io::details::io_lockable_unlocked_out_obs_t<T>>)
+inline constexpr void device_sync_define(::fast_io::basic_general_io_lockable_ref<T, Mutex> mtx,
+										 ::fast_io::tx::durability_mode dm) FAST_IO_HERBCEPTIONS_THROWS
+{
+	::fast_io::details::io_lockable_tx_raii_guard lg{io_stream_mutex_ref_define(mtx)};
+	decltype(auto) uobs{output_stream_unlocked_ref_define(mtx)};
+	device_sync_define(uobs, dm);
+}
+
+template <typename T, typename Mutex>
+	requires(::fast_io::operations::defines::has_output_or_io_stream_ref_define<T &> &&
+			 ::fast_io::tx::range_durable_device<::fast_io::details::io_lockable_unlocked_out_obs_t<T>>)
+inline constexpr void device_sync_range_define(::fast_io::basic_general_io_lockable_ref<T, Mutex> mtx,
+											   ::fast_io::intfpos_t off, ::fast_io::seekdir sdir,
+											   ::std::size_t bytes,
+											   ::fast_io::tx::durability_mode dm) FAST_IO_HERBCEPTIONS_THROWS
+{
+	::fast_io::details::io_lockable_tx_raii_guard lg{io_stream_mutex_ref_define(mtx)};
+	decltype(auto) uobs{output_stream_unlocked_ref_define(mtx)};
+	device_sync_range_define(uobs, off, sdir, bytes, dm);
+}
+
+template <typename T, typename Mutex>
+	requires(::fast_io::operations::defines::has_output_or_io_stream_ref_define<T &> &&
+			 requires(::fast_io::details::io_lockable_unlocked_out_obs_t<T> const &cu) {
+				 { atomic_write_granularity_define(cu) } noexcept -> ::std::same_as<::fast_io::tx::atomic_write_granularity>;
+			 })
+[[nodiscard]] inline constexpr ::fast_io::tx::atomic_write_granularity
+atomic_write_granularity_define(::fast_io::basic_general_io_lockable_ref<T, Mutex> mtx) noexcept
+{
+	::fast_io::details::io_lockable_tx_raii_guard lg{io_stream_mutex_ref_define(mtx)};
+	decltype(auto) uobs{output_stream_unlocked_ref_define(mtx)};
+	return atomic_write_granularity_define(uobs);
+}
+
+template <typename T, typename Mutex>
+	requires(::fast_io::operations::defines::has_output_or_io_stream_ref_define<T &> &&
+			 ::fast_io::tx::atomic_positioned_output_device<::fast_io::details::io_lockable_unlocked_out_obs_t<T>>)
+inline constexpr void atomic_pwrite_all_bytes_define(
+	::fast_io::basic_general_io_lockable_ref<T, Mutex> mtx, ::std::byte const *first, ::std::byte const *last,
+	::fast_io::intfpos_t off, ::fast_io::seekdir sdir, ::fast_io::tx::durability_mode dm) FAST_IO_HERBCEPTIONS_THROWS
+{
+	::fast_io::details::io_lockable_tx_raii_guard lg{io_stream_mutex_ref_define(mtx)};
+	decltype(auto) uobs{output_stream_unlocked_ref_define(mtx)};
+	atomic_pwrite_all_bytes_define(uobs, first, last, off, sdir, dm);
+}
+
+template <typename T, typename Mutex>
+	requires(::fast_io::operations::defines::has_output_or_io_stream_ref_define<T &> &&
+			 ::fast_io::tx::vectored_atomic_positioned_output_device<
+				 ::fast_io::details::io_lockable_unlocked_out_obs_t<T>>)
+inline constexpr void scatter_atomic_pwrite_all_bytes_define(
+	::fast_io::basic_general_io_lockable_ref<T, Mutex> mtx, ::fast_io::io_scatter_t const *scs, ::std::size_t n,
+	::fast_io::intfpos_t off, ::fast_io::seekdir sdir, ::fast_io::tx::durability_mode dm) FAST_IO_HERBCEPTIONS_THROWS
+{
+	::fast_io::details::io_lockable_tx_raii_guard lg{io_stream_mutex_ref_define(mtx)};
+	decltype(auto) uobs{output_stream_unlocked_ref_define(mtx)};
+	scatter_atomic_pwrite_all_bytes_define(uobs, scs, n, off, sdir, dm);
+}
+
+template <typename T, typename Mutex>
+	requires(::fast_io::operations::defines::has_output_or_io_stream_ref_define<T &> &&
+			 ::fast_io::tx::fused_durable_positioned_output_device<
+				 ::fast_io::details::io_lockable_unlocked_out_obs_t<T>>)
+inline constexpr void durable_pwrite_all_bytes_define(
+	::fast_io::basic_general_io_lockable_ref<T, Mutex> mtx, ::std::byte const *first, ::std::byte const *last,
+	::fast_io::intfpos_t off, ::fast_io::seekdir sdir, ::fast_io::tx::durability_mode dm) FAST_IO_HERBCEPTIONS_THROWS
+{
+	::fast_io::details::io_lockable_tx_raii_guard lg{io_stream_mutex_ref_define(mtx)};
+	decltype(auto) uobs{output_stream_unlocked_ref_define(mtx)};
+	durable_pwrite_all_bytes_define(uobs, first, last, off, sdir, dm);
+}
+
+template <typename T, typename Mutex>
+	requires(::fast_io::operations::defines::has_output_or_io_stream_ref_define<T &> &&
+			 ::fast_io::tx::vectored_fused_durable_positioned_output_device<
+				 ::fast_io::details::io_lockable_unlocked_out_obs_t<T>>)
+inline constexpr void durable_scatter_pwrite_all_bytes_define(
+	::fast_io::basic_general_io_lockable_ref<T, Mutex> mtx, ::fast_io::io_scatter_t const *scs, ::std::size_t n,
+	::fast_io::intfpos_t off, ::fast_io::seekdir sdir, ::fast_io::tx::durability_mode dm) FAST_IO_HERBCEPTIONS_THROWS
+{
+	::fast_io::details::io_lockable_tx_raii_guard lg{io_stream_mutex_ref_define(mtx)};
+	decltype(auto) uobs{output_stream_unlocked_ref_define(mtx)};
+	durable_scatter_pwrite_all_bytes_define(uobs, scs, n, off, sdir, dm);
+}
+
+} // namespace fast_io

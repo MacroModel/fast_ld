@@ -1,0 +1,26 @@
+# Build directories
+build/
+*-build/
+cmake-build-*/
+.tmp/
+out/
+
+# Compiled artifacts
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.wasm
+*.out
+*.pdb
+
+# Editor & tooling caches
+.cache/
+.vscode/
+.idea/
+compile_commands.json
+.DS_Store
