@@ -57,7 +57,7 @@ public:
 		  slice_size_{loader_.size()},
 		  display_path_{path.data(), path.data() + path.size()}
 	{
-#if defined(__linux__) && defined(MADV_SEQUENTIAL)
+#if (defined(__linux__) || defined(__APPLE__)) && defined(MADV_SEQUENTIAL)
 		if (slice_size_ >= (4ULL * 1024ULL * 1024ULL))
 		{
 			(void)::madvise(const_cast<::std::byte *>(slice_data_), slice_size_, MADV_SEQUENTIAL);
@@ -77,7 +77,7 @@ public:
 		  slice_size_{loader_.size()},
 		  display_path_{full_display.data(), full_display.data() + full_display.size()}
 	{
-#if defined(__linux__) && defined(MADV_SEQUENTIAL)
+#if (defined(__linux__) || defined(__APPLE__)) && defined(MADV_SEQUENTIAL)
 		if (slice_size_ >= (4ULL * 1024ULL * 1024ULL))
 		{
 			(void)::madvise(const_cast<::std::byte *>(slice_data_), slice_size_, MADV_SEQUENTIAL);

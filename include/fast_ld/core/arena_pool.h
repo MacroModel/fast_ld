@@ -98,6 +98,8 @@ class concurrent_bump_arena
 	using byte_alloc = ::fast_io::typed_generic_allocator_adapter<::fast_io::native_global_allocator, ::std::byte>;
 
 	static inline ::std::atomic<::std::uint64_t> next_arena_uid_{1u};
+	static inline constexpr ::std::size_t cacheline_align{::fast_io::hardware_destructive_interference_align};
+	static inline constexpr ::std::size_t slab_hdr_bytes{(sizeof(slab_node) + cacheline_align - 1u) & ~(cacheline_align - 1u)};
 	static inline constexpr ::std::size_t initial_slab_bytes{64u * 1024u};
 	static inline constexpr ::std::size_t max_slab_bytes{4u * 1024u * 1024u};
 	static inline constexpr ::std::size_t tlab_max_chunk_bytes{256u * 1024u};
@@ -115,7 +117,7 @@ class concurrent_bump_arena
 
 	[[nodiscard]] slab_node *alloc_new_slab(::std::size_t min_payload) noexcept
 	{
-		::std::size_t const hdr_sz{(sizeof(slab_node) + 63u) & ~static_cast<::std::size_t>(63u)};
+		constexpr ::std::size_t hdr_sz{slab_hdr_bytes};
 		::std::size_t hint{next_slab_hint_.load(::std::memory_order_relaxed)};
 		if (hint < max_slab_bytes)
 		{
@@ -144,7 +146,7 @@ class concurrent_bump_arena
 
 	[[nodiscard]] ::std::byte *allocate_from_shared_slab(::std::size_t n, ::std::size_t align) noexcept
 	{
-		::std::size_t const hdr_sz{(sizeof(slab_node) + 63u) & ~static_cast<::std::size_t>(63u)};
+		constexpr ::std::size_t hdr_sz{slab_hdr_bytes};
 		for (;;)
 		{
 			slab_node *cur{head_.load(::std::memory_order_acquire)};
@@ -183,7 +185,7 @@ public:
 	{
 		arena_uid_ = next_arena_uid_.fetch_add(1u, ::std::memory_order_relaxed);
 		next_slab_hint_.store(initial_slab_bytes, ::std::memory_order_relaxed);
-		::std::size_t const hdr_sz{(sizeof(slab_node) + 63u) & ~static_cast<::std::size_t>(63u)};
+		constexpr ::std::size_t hdr_sz{slab_hdr_bytes};
 		slab_node *cur{head_.exchange(nullptr, ::std::memory_order_acquire)};
 		while (cur != nullptr)
 		{
@@ -205,7 +207,7 @@ public:
 		{
 			align = 1u;
 		}
-		if (n <= tlab_max_alloc && align <= 64u) [[likely]]
+		if (n <= tlab_max_alloc && align <= cacheline_align) [[likely]]
 		{
 			tlab_state &tl{thread_tlab()};
 			if (tl.owner_id == arena_uid_) [[likely]]
@@ -221,11 +223,11 @@ public:
 			}
 			::std::size_t const hint{next_slab_hint_.load(::std::memory_order_relaxed)};
 			::std::size_t tlab_sz{(hint <= initial_slab_bytes) ? 32768u : tlab_max_chunk_bytes};
-			if (tlab_sz < n + 64u)
+			if (tlab_sz < n + cacheline_align)
 			{
 				tlab_sz = tlab_max_chunk_bytes;
 			}
-			::std::byte *chunk{allocate_from_shared_slab(tlab_sz, 64u)};
+			::std::byte *chunk{allocate_from_shared_slab(tlab_sz, cacheline_align)};
 			tl.owner_id = arena_uid_;
 			tl.cur = chunk + n;
 			tl.end = chunk + tlab_sz;

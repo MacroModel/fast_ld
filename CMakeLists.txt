@@ -12,7 +12,14 @@ option(FAST_LD_STATIC_RUNTIME "Statically link libstdc++ and libgcc for portable
 set(FAST_LD_FAST_IO_DIR "" CACHE PATH "Optional local path to fast_io repository or include/ directory")
 set(FAST_LD_FAST_IO_GIT_REPO "https://github.com/MacroModel/fast_io_new.git" CACHE STRING "Git repository for fast_io FetchContent")
 # Always pin to an immutable 40-char Git commit SHA (never a floating branch) for reproducible builds.
-set(FAST_LD_FAST_IO_GIT_TAG "37ea3f7a720bea777b7a6ddd2171af9f2f6340a6" CACHE STRING "Pinned Git commit SHA for fast_io FetchContent")
+# f36a2a12 uses an AArch64-only "+w" asm constraint on SSE2 in blake2.h
+# and blake3.h. Keep x86 builds on the previous working headers.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|X86_64|amd64|AMD64|i[3-6]86|x86)$")
+	set(FAST_LD_DEFAULT_FAST_IO_REV "37ea3f7a720bea777b7a6ddd2171af9f2f6340a6")
+else()
+	set(FAST_LD_DEFAULT_FAST_IO_REV "f36a2a120a8be40ff552f53011f0e476944bb57c")
+endif()
+set(FAST_LD_FAST_IO_GIT_TAG "${FAST_LD_DEFAULT_FAST_IO_REV}" CACHE STRING "Pinned Git commit SHA for fast_io FetchContent")
 
 if(FAST_LD_FAST_IO_DIR)
 	if(EXISTS "${FAST_LD_FAST_IO_DIR}/include/fast_io.h")
@@ -28,7 +35,6 @@ else()
 		fast_io
 		GIT_REPOSITORY "${FAST_LD_FAST_IO_GIT_REPO}"
 		GIT_TAG "${FAST_LD_FAST_IO_GIT_TAG}"
-		GIT_SHALLOW TRUE
 		GIT_SUBMODULES ""
 		SOURCE_SUBDIR include
 	)
@@ -73,9 +79,16 @@ foreach(tgt fast_ld_lib fld)
 	else()
 		target_compile_options(${tgt} PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
 		if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
-			target_compile_options(${tgt} PRIVATE -O3 -fno-semantic-interposition -ffunction-sections -fdata-sections)
+			target_compile_options(${tgt} PRIVATE -O3 -ffunction-sections -fdata-sections)
+			if(NOT APPLE)
+				target_compile_options(${tgt} PRIVATE -fno-semantic-interposition)
+			endif()
 			if(FAST_LD_NATIVE_ARCH)
-				target_compile_options(${tgt} PRIVATE -march=native)
+				if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64)$")
+					target_compile_options(${tgt} PRIVATE -mcpu=native)
+				else()
+					target_compile_options(${tgt} PRIVATE -march=native)
+				endif()
 			endif()
 		endif()
 		if(FAST_LD_ENABLE_ASAN)
@@ -132,6 +145,7 @@ if(NOT WIN32)
 	)
 	add_custom_command(TARGET fld-wrapper POST_BUILD
 		COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:fld>/replace_fld/lib/fld"
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:fld-wrapper>" "$<TARGET_FILE_DIR:fld>/replace_fld/lib/fld/$<TARGET_FILE_NAME:fld-wrapper>"
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:fld-wrapper>" "$<TARGET_FILE_DIR:fld>/replace_fld/lib/fld/fld-wrapper.so"
 		VERBATIM
 	)

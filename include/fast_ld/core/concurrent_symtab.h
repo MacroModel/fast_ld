@@ -108,15 +108,60 @@ private:
 		return tag;
 	}
 
-	FAST_LD_ALWAYS_INLINE void load_group16(::std::size_t base, ::std::uint8_t (&out)[16]) const noexcept
+	FAST_LD_ALWAYS_INLINE void load_group16_relaxed(::std::size_t base, ::std::uint8_t (&out)[16]) const noexcept
 	{
 		// Read each published byte atomically even in non-sanitized builds.
 		for (::std::size_t i{}; i != 16u; ++i)
 		{
 			out[i] = ctrl_[base + i].load(::std::memory_order_relaxed);
 		}
-		::std::atomic_thread_fence(::std::memory_order_acquire);
 	}
+
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__) && (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+	using group_mask_t = ::std::uint64_t;
+
+	[[nodiscard]] static FAST_LD_ALWAYS_INLINE group_mask_t match_byte_mask(::std::uint8_t const (&c16)[16], ::std::uint8_t needle) noexcept
+	{
+		return simd::swiss_nibble_match_group16(c16, needle);
+	}
+
+	[[nodiscard]] static FAST_LD_ALWAYS_INLINE group_mask_t match_highbit_mask(::std::uint8_t const (&c16)[16]) noexcept
+	{
+		return simd::swiss_nibble_highbit16(c16);
+	}
+
+	[[nodiscard]] static FAST_LD_ALWAYS_INLINE unsigned mask_first_lane(group_mask_t m) noexcept
+	{
+		return static_cast<unsigned>(__builtin_ctzll(m)) >> 2u;
+	}
+
+	[[nodiscard]] static FAST_LD_ALWAYS_INLINE unsigned mask_popcount(group_mask_t m) noexcept
+	{
+		return static_cast<unsigned>(__builtin_popcountll(m));
+	}
+#else
+	using group_mask_t = ::std::uint32_t;
+
+	[[nodiscard]] static FAST_LD_ALWAYS_INLINE group_mask_t match_byte_mask(::std::uint8_t const (&c16)[16], ::std::uint8_t needle) noexcept
+	{
+		return simd::swiss_match_group16(c16, needle);
+	}
+
+	[[nodiscard]] static FAST_LD_ALWAYS_INLINE group_mask_t match_highbit_mask(::std::uint8_t const (&c16)[16]) noexcept
+	{
+		return simd::swiss_match_highbit16(c16);
+	}
+
+	[[nodiscard]] static FAST_LD_ALWAYS_INLINE unsigned mask_first_lane(group_mask_t m) noexcept
+	{
+		return static_cast<unsigned>(__builtin_ctz(m));
+	}
+
+	[[nodiscard]] static FAST_LD_ALWAYS_INLINE unsigned mask_popcount(group_mask_t m) noexcept
+	{
+		return static_cast<unsigned>(__builtin_popcount(m));
+	}
+#endif
 
 	[[nodiscard]] FAST_LD_ALWAYS_INLINE bool
 	slot_matches(slot_type const &s, ::std::string_view sv, ::std::uint64_t pfx8) const noexcept
@@ -227,8 +272,8 @@ public:
 		for (::std::size_t g{}; g != num_groups; ++g)
 		{
 			alignas(16)::std::uint8_t c16[16];
-			load_group16(g << 4u, c16);
-			total += static_cast<::std::size_t>(__builtin_popcount(simd::swiss_match_highbit16(c16)));
+			load_group16_relaxed(g << 4u, c16);
+			total += static_cast<::std::size_t>(mask_popcount(match_highbit_mask(c16)));
 		}
 		if (auto *next{overflow_.load(::std::memory_order_acquire)})
 		{
@@ -263,12 +308,16 @@ public:
 		{
 			::std::size_t const base{group << 4u};
 			alignas(16)::std::uint8_t c16[16];
-			table->load_group16(base, c16);
+			table->load_group16_relaxed(base, c16);
 
-			::std::uint32_t match{simd::swiss_match_group16(c16, h2)};
+			group_mask_t match{match_byte_mask(c16, h2)};
+			if (match != 0u)
+			{
+				::std::atomic_thread_fence(::std::memory_order_acquire);
+			}
 			while (match != 0u)
 			{
-				unsigned const bit{static_cast<unsigned>(__builtin_ctz(match))};
+				unsigned const bit{mask_first_lane(match)};
 				slot_type &s{table->slots_[base + bit]};
 				if (slot_matches(s, sv, pfx8))
 				{
@@ -277,8 +326,8 @@ public:
 				match &= (match - 1u);
 			}
 
-			if (simd::swiss_match_group16(c16, 0x00u) != 0u &&
-				simd::swiss_match_group16(c16, 0x01u) == 0u)
+			if (match_byte_mask(c16, 0x00u) != 0u &&
+				match_byte_mask(c16, 0x01u) == 0u)
 			{
 				return nullptr;
 			}
@@ -327,35 +376,40 @@ public:
 			for (;;)
 			{
 				alignas(16)::std::uint8_t c16[16];
-				table->load_group16(base, c16);
+				table->load_group16_relaxed(base, c16);
 
-				::std::uint32_t match{simd::swiss_match_group16(c16, h2)};
-				while (match != 0u)
+				group_mask_t match{match_byte_mask(c16, h2)};
+				if (match != 0u)
 				{
-					unsigned const bit{static_cast<unsigned>(__builtin_ctz(match))};
-					slot_type &s{table->slots_[base + bit]};
-					if (slot_matches(s, sv, pfx8))
+					// Pair with publisher's `ctrl_[idx].store(h2, memory_order_release)` ONLY when an `h2` tag matched!
+					::std::atomic_thread_fence(::std::memory_order_acquire);
+					do
 					{
-						return __builtin_addressof(s);
-					}
-					match &= (match - 1u);
+						unsigned const bit{mask_first_lane(match)};
+						slot_type &s{table->slots_[base + bit]};
+						if (slot_matches(s, sv, pfx8))
+						{
+							return __builtin_addressof(s);
+						}
+						match &= (match - 1u);
+					} while (match != 0u);
 				}
 
 				// If any slot in this 16-slot group is mid-claim (0x01), wait ~5 cycles so duplicate inserts serialize cleanly:
-				if (simd::swiss_match_group16(c16, 0x01u) != 0u)
+				if (match_byte_mask(c16, 0x01u) != 0u)
 				{
 					details::cpu_relax_spin();
 					continue;
 				}
 
-				::std::uint32_t const empty_mask{simd::swiss_match_group16(c16, 0x00u)};
+				group_mask_t const empty_mask{match_byte_mask(c16, 0x00u)};
 				if (empty_mask == 0u)
 				{
 					break; // Group is 100% published; quadratic-probe next group
 				}
 
 				// Deterministic lowest empty index ensures all concurrent contenders target the exact same byte:
-				unsigned const first_empty{static_cast<unsigned>(__builtin_ctz(empty_mask))};
+				unsigned const first_empty{mask_first_lane(empty_mask)};
 				::std::size_t const idx{base + first_empty};
 				::std::uint8_t expected{0x00u};
 				if (!table->ctrl_[idx].compare_exchange_strong(
@@ -412,11 +466,11 @@ public:
 				{
 					::std::size_t const base{g << 4u};
 					alignas(16)::std::uint8_t c16[16];
-					load_group16(base, c16);
-					::std::uint32_t mask{simd::swiss_match_highbit16(c16)};
+					load_group16_relaxed(base, c16);
+					group_mask_t mask{match_highbit_mask(c16)};
 					while (mask != 0u)
 					{
-						unsigned const bit{static_cast<unsigned>(__builtin_ctz(mask))};
+						unsigned const bit{mask_first_lane(mask)};
 						fn(slots_[base + bit], worker_id);
 						mask &= (mask - 1u);
 					}
@@ -441,11 +495,11 @@ public:
 		{
 			::std::size_t const base{g << 4u};
 			alignas(16)::std::uint8_t c16[16];
-			load_group16(base, c16);
-			::std::uint32_t mask{simd::swiss_match_highbit16(c16)};
+			load_group16_relaxed(base, c16);
+			group_mask_t mask{match_highbit_mask(c16)};
 			while (mask != 0u)
 			{
-				unsigned const bit{static_cast<unsigned>(__builtin_ctz(mask))};
+				unsigned const bit{mask_first_lane(mask)};
 				fn(slots_[base + bit]);
 				mask &= (mask - 1u);
 			}
@@ -483,8 +537,8 @@ public:
 			for (::std::size_t g{gb}; g != ge; ++g)
 			{
 				alignas(16)::std::uint8_t c16[16];
-				load_group16(g << 4u, c16);
-				c += static_cast<::std::uint32_t>(__builtin_popcount(simd::swiss_match_highbit16(c16)));
+				load_group16_relaxed(g << 4u, c16);
+				c += static_cast<::std::uint32_t>(mask_popcount(match_highbit_mask(c16)));
 			}
 			counts[sh] = c;
 		});
@@ -509,11 +563,11 @@ public:
 			{
 				::std::size_t const base{g << 4u};
 				alignas(16)::std::uint8_t c16[16];
-				load_group16(base, c16);
-				::std::uint32_t mask{simd::swiss_match_highbit16(c16)};
+				load_group16_relaxed(base, c16);
+				group_mask_t mask{match_highbit_mask(c16)};
 				while (mask != 0u)
 				{
-					unsigned const bit{static_cast<unsigned>(__builtin_ctz(mask))};
+					unsigned const bit{mask_first_lane(mask)};
 					dst_raw[w++] = __builtin_addressof(slots_[base + bit]);
 					mask &= (mask - 1u);
 				}

@@ -332,13 +332,41 @@ xychart-beta
 
 ---
 
+### 6.8 Matrix VI — Native Apple Silicon M4 (`arm64` / `AArch64`) Evaluation & Hardware PMU Profile
+
+Measured natively on **Apple M4** (`10` cores: `4P + 6E`, `128 B` L2 cache lines, `16 KiB` VM pages, `arm64-apple-darwin`) via a zero-shell `posix_spawn` + `waitid(WNOWAIT)` + `proc_pid_rusage(RUSAGE_INFO_V4)` kernel PMU harness recording median wall time, Peak RSS, hardware retired instructions (`ri_instructions`), and CPU core cycles (`ri_cycles`):
+
+#### A. Native Apple Mach-O `arm64` (`ld64.fld` vs Apple `ld-prime` vs `LLVM ld64.lld 20.1.8`)
+
+| Native Mach-O `arm64` Workload | `fast_ld` (`ld64.fld`) | Apple `ld-prime` (`/usr/bin/ld`) | `LLVM ld64.lld 20.1.8` | `fast_ld` Speedup & PMU Advantage |
+| :--- | :---: | :---: | :---: | :--- |
+| **`M4-MachO-1` 1-TU Micro + SHA-256 CodeSign** | **`5.65 ms`** (`3.7 MiB`, `67.3M` insns) | `17.57 ms` (`28.6 MiB`, `210.7M` insns) | `20.99 ms` (`31.1 MiB`, `281.1M` insns) | **`3.11x` vs Apple `ld`**, **`3.71x` vs LLD**, **`7.7x` lower RSS** |
+| **`M4-MachO-2` 128-TU `-dylib` + CodeSign** | **`9.67 ms`** (`13.0 MiB`, `127.8M` insns) | `29.37 ms` (`33.9 MiB`, `315.6M` insns) | `28.22 ms` (`37.1 MiB`, `363.8M` insns) | **`3.04x` vs Apple `ld`**, **`2.92x` vs LLD**, **`2.8x` fewer insns** |
+| **`M4-MachO-3` 256-TU `-dead_strip` + CodeSign** | **`10.28 ms`** (`17.4 MiB`, `183.4M` insns) | `24.95 ms` (`36.9 MiB`, `377.2M` insns) | `29.61 ms` (`39.6 MiB`, `397.0M` insns) | **`2.43x` vs Apple `ld`**, **`2.88x` vs LLD**, **`2.7x` fewer cycles** |
+| **`M4-MachO-4` 256-TU `-r` Relocatable `MH_OBJECT`** | **`9.39 ms`** (`16.2 MiB`, `134.5M` insns) | `16.56 ms` (`32.1 MiB`, `279.5M` insns) | *Unsupported (`-r` not implemented)* | **`1.76x` faster & `2.08x` fewer insns vs Apple `ld`** |
+| **`M4-MachO-5` 16-TU ThinLTO (`-flto=thin`) + CodeSign** | **`31.34 ms`** | `50.43 ms` | `34.22 ms` | **`1.61x` vs Apple `ld`**, **`1.09x` vs LLD** |
+
+#### B. ELF `aarch64-linux-gnu` & Cross-Format (`fast_ld` vs `mold 3.0.0` vs `LLD 20.1.8` vs `gold 2.44` vs `ld.bfd 2.44`)
+
+| Apple M4 AArch64 Workload (`256 TUs`, `~50K+` relocs) | `fast_ld` (`fld`) | `mold 3.0.0` (`--no-fork`) | `LLD 20.1.8` | `gold 2.44` (`--threads`) | `ld.bfd 2.44` | `fast_ld` Hardware PMU & Speedup |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`M4-ELF-1` 32 Static `.a` Archives (`256 TUs`)** | **`8.81 ms`** (`105.2M` insns, `32.0M` cyc) | `10.54 ms` (`167.8M` insns, `125.2M` cyc) | `27.43 ms` (`336.9M` insns) | `18.56 ms` | `46.37 ms` | **`1.20x` vs mold (`3.9x` fewer cycles)**, **`3.11x` vs LLD**, **`2.11x` vs gold** |
+| **`M4-ELF-2` 256-TU Relocatable (`-r`)** | **`10.97 ms`** (`138.6M` insns, `80.0M` cyc) | `19.32 ms` (`291.7M` insns, `263.8M` cyc) | `63.77 ms` (`596.2M` insns) | `29.05 ms` | `60.92 ms` | **`1.76x` vs mold (`3.3x` fewer cycles)**, **`5.81x` vs LLD**, **`2.65x` vs gold** |
+| **`M4-ELF-3` 256-TU PIE (`--build-id=sha1`)** | **`10.51 ms`** (`161.0M` insns, `93.3M` cyc) | `10.83 ms` (`218.8M` insns, `178.0M` cyc) | `30.81 ms` (`378.8M` insns) | `24.00 ms` | `59.48 ms` | **`#1` (`1.91x` fewer cycles than mold)**, **`2.93x` vs LLD**, **`2.28x` vs gold** |
+| **`M4-ELF-4` 256-TU PIE (`--gc-sections --icf=all`)** | **`11.38 ms`** (`146.6M` insns, `78.9M` cyc) | `12.72 ms` (`197.7M` insns, `144.3M` cyc) | `43.43 ms` (`447.5M` insns) | `30.97 ms` | — | **`1.12x` vs mold (`1.83x` fewer cycles)**, **`3.82x` vs LLD**, **`2.72x` vs gold** |
+| **`M4-ELF-5` 256-TU DWARF Debug PIE (`-g`)** | **`12.78 ms`** (`202.5M` insns, `127.6M` cyc) | `17.80 ms` (`272.9M` insns, `205.2M` cyc) | `31.73 ms` (`441.5M` insns) | `26.95 ms` | `80.09 ms` | **`1.39x` vs mold**, **`2.48x` vs LLD**, **`2.11x` vs gold**, **`6.27x` vs bfd** |
+| **`M4-COFF` 256-TU Windows `ARM64` (`/OPT:REF`)** | **`9.77 ms`** (`136.1M` insns) | — | `37.84 ms` (`482.4M` insns) | — | — | **`3.87x` faster & `3.54x` fewer instructions vs `lld-link`** |
+| **`M4-WASM` 256-TU `wasm32` (`--gc-sections`)** | **`9.03 ms`** (`138.0M` insns) | — | `22.59 ms` (`330.1M` insns) | — | — | **`2.50x` faster & `2.39x` fewer instructions vs `wasm-ld`** |
+
+---
+
 ## 7. Drop-In `replace_fld` & `replace_lld` Distributions & C++23 Library API
 
 Building `fast_ld` automatically stages two zero-configuration drop-in replacement trees inside the build directory (`<build>/replace_fld` and `<build>/replace_lld`):
 
 ### 7.1 Build Instructions
 
-`fast_ld` automatically fetches its `fast_io` dependency at configure time via CMake `FetchContent` pinned to an **explicit immutable commit SHA** (`FAST_LD_FAST_IO_GIT_TAG`, currently `37ea3f7a720bea777b7a6ddd2171af9f2f6340a6` from `https://github.com/MacroModel/fast_io_new.git`), ensuring 100% reproducible builds without floating branch drift or vendored headers:
+`fast_ld` automatically fetches its `fast_io` dependency at configure time via CMake `FetchContent` pinned to an **explicit immutable commit SHA** (`FAST_LD_FAST_IO_GIT_TAG`, currently `f36a2a120a8be40ff552f53011f0e476944bb57c` from `https://github.com/MacroModel/fast_io_new.git`), ensuring 100% reproducible builds without floating branch drift or vendored headers:
 
 ```bash
 # Default build (automatically fetches pinned fast_io commit via CMake FetchContent):

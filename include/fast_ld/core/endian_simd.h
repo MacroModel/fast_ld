@@ -235,6 +235,8 @@ using v32i8 [[gnu::vector_size(32), gnu::may_alias]] = char;
 using v64u8 [[gnu::vector_size(64), gnu::may_alias]] = unsigned char;
 #elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
 using v16u8 [[gnu::vector_size(16), gnu::may_alias]] = unsigned char;
+using v16i8 [[gnu::vector_size(16), gnu::may_alias]] = signed char;
+using v8u16 [[gnu::vector_size(16), gnu::may_alias]] = unsigned short;
 using v8u8 [[gnu::vector_size(8), gnu::may_alias]] = unsigned char;
 using v2u64 [[gnu::vector_size(16), gnu::may_alias]] = ::std::uint64_t;
 #elif (defined(__GNUC__) || defined(__clang__)) && defined(__loongarch_sx)
@@ -263,17 +265,13 @@ swiss_match_group16(::std::uint8_t const *ctrl16, ::std::uint8_t needle) noexcep
 	__builtin_memcpy(__builtin_addressof(c), ctrl16, 16u);
 	v16u8 const n{needle, needle, needle, needle, needle, needle, needle, needle,
 				  needle, needle, needle, needle, needle, needle, needle, needle};
-	v16u8 const cmp = reinterpret_cast<v16u8>(c == n);
 	static constexpr v16u8 bit_weights{1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
 									   1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u};
-	v16u8 const masked{cmp & bit_weights};
-	::std::uint32_t lo{};
-	::std::uint32_t hi{};
-	for (unsigned i{}; i != 8u; ++i)
-	{
-		lo |= masked[i];
-		hi |= masked[i + 8u];
-	}
+	v16u8 const masked{reinterpret_cast<v16u8>(c == n) & bit_weights};
+	v8u8 const lo_vec{__builtin_shufflevector(masked, masked, 0, 1, 2, 3, 4, 5, 6, 7)};
+	v8u8 const hi_vec{__builtin_shufflevector(masked, masked, 8, 9, 10, 11, 12, 13, 14, 15)};
+	::std::uint32_t const lo{static_cast<::std::uint32_t>(__builtin_neon_vaddv_u8(lo_vec))};
+	::std::uint32_t const hi{static_cast<::std::uint32_t>(__builtin_neon_vaddv_u8(hi_vec))};
 	return lo | (hi << 8u);
 #else
 	// Branchless 64-bit SWAR 2x8-byte match (works on RV64, i686, PPC, s390x, m68k, Wasm!)
@@ -284,11 +282,41 @@ swiss_match_group16(::std::uint8_t const *ctrl16, ::std::uint8_t needle) noexcep
 	::std::uint64_t const x1{w1 ^ bcast};
 	::std::uint64_t const z0{(x0 - 0x0101010101010101ULL) & (~x0) & 0x8080808080808080ULL};
 	::std::uint64_t const z1{(x1 - 0x0101010101010101ULL) & (~x1) & 0x8080808080808080ULL};
-	::std::uint32_t const m0{static_cast<::std::uint32_t>(((z0 >> 7u) * 0x0102040810204081ULL) >> 56u) & 0xFFu};
-	::std::uint32_t const m1{static_cast<::std::uint32_t>(((z1 >> 7u) * 0x0102040810204081ULL) >> 56u) & 0xFFu};
+	::std::uint32_t const m0{static_cast<::std::uint32_t>(((z0 >> 7u) * 0x0102040810204080ULL) >> 56u) & 0xFFu};
+	::std::uint32_t const m1{static_cast<::std::uint32_t>(((z1 >> 7u) * 0x0102040810204080ULL) >> 56u) & 0xFFu};
 	return m0 | (m1 << 8u);
 #endif
 }
+
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__) && (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+/// @brief Ultra-fast 4-instruction AArch64 NEON 4-bit-nibble SwissTable match (`cmeq` + `shrn #4` + `fmov` + `and #0x1111...`),
+///        where lane `k` (`0..15`) sets bit `4*k` (`__builtin_ctzll(m) >> 2` = lane, `__builtin_popcountll(m)` = count).
+[[nodiscard]] FAST_LD_ALWAYS_INLINE inline ::std::uint64_t
+swiss_nibble_match_group16(::std::uint8_t const *ctrl16, ::std::uint8_t needle) noexcept
+{
+	v16u8 c;
+	__builtin_memcpy(__builtin_addressof(c), ctrl16, 16u);
+	v16u8 const n{needle, needle, needle, needle, needle, needle, needle, needle,
+				  needle, needle, needle, needle, needle, needle, needle, needle};
+	v8u16 const u16{reinterpret_cast<v8u16>(c == n) >> 4u};
+	v8u8 const narrow{__builtin_convertvector(u16, v8u8)};
+	::std::uint64_t m{};
+	__builtin_memcpy(__builtin_addressof(m), __builtin_addressof(narrow), 8u);
+	return m & 0x1111111111111111ULL;
+}
+
+[[nodiscard]] FAST_LD_ALWAYS_INLINE inline ::std::uint64_t
+swiss_nibble_highbit16(::std::uint8_t const *ctrl16) noexcept
+{
+	v16i8 c;
+	__builtin_memcpy(__builtin_addressof(c), ctrl16, 16u);
+	v8u16 const u16{reinterpret_cast<v8u16>(c < v16i8{}) >> 4u};
+	v8u8 const narrow{__builtin_convertvector(u16, v8u8)};
+	::std::uint64_t m{};
+	__builtin_memcpy(__builtin_addressof(m), __builtin_addressof(narrow), 8u);
+	return m & 0x1111111111111111ULL;
+}
+#endif
 
 /// @brief Returns a 16-bit bitmask where `ctrl[i]` has its high bit set (`(ctrl[i] & 0x80) != 0`, i.e. published slot).
 [[nodiscard]] FAST_LD_ALWAYS_INLINE inline ::std::uint32_t
@@ -301,11 +329,22 @@ swiss_match_highbit16(::std::uint8_t const *ctrl16) noexcept
 #elif defined(_MSC_VER) && (defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
 	__m128i const c{_mm_loadu_si128(reinterpret_cast<__m128i const *>(ctrl16))};
 	return static_cast<::std::uint32_t>(_mm_movemask_epi8(c) & 0xFFFF);
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
+	v16i8 c;
+	__builtin_memcpy(__builtin_addressof(c), ctrl16, 16u);
+	static constexpr v16u8 bit_weights{1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
+									   1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u};
+	v16u8 const masked{reinterpret_cast<v16u8>(c < v16i8{}) & bit_weights};
+	v8u8 const lo_vec{__builtin_shufflevector(masked, masked, 0, 1, 2, 3, 4, 5, 6, 7)};
+	v8u8 const hi_vec{__builtin_shufflevector(masked, masked, 8, 9, 10, 11, 12, 13, 14, 15)};
+	::std::uint32_t const lo{static_cast<::std::uint32_t>(__builtin_neon_vaddv_u8(lo_vec))};
+	::std::uint32_t const hi{static_cast<::std::uint32_t>(__builtin_neon_vaddv_u8(hi_vec))};
+	return lo | (hi << 8u);
 #else
 	::std::uint64_t const z0{read_le<::std::uint64_t>(ctrl16) & 0x8080808080808080ULL};
 	::std::uint64_t const z1{read_le<::std::uint64_t>(ctrl16 + 8u) & 0x8080808080808080ULL};
-	::std::uint32_t const m0{static_cast<::std::uint32_t>(((z0 >> 7u) * 0x0102040810204081ULL) >> 56u) & 0xFFu};
-	::std::uint32_t const m1{static_cast<::std::uint32_t>(((z1 >> 7u) * 0x0102040810204081ULL) >> 56u) & 0xFFu};
+	::std::uint32_t const m0{static_cast<::std::uint32_t>(((z0 >> 7u) * 0x0102040810204080ULL) >> 56u) & 0xFFu};
+	::std::uint32_t const m1{static_cast<::std::uint32_t>(((z1 >> 7u) * 0x0102040810204080ULL) >> 56u) & 0xFFu};
 	return m0 | (m1 << 8u);
 #endif
 }
