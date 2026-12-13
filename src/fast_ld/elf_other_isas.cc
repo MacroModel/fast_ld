@@ -207,6 +207,9 @@ errc link_elf_invocation(
 			"  --[no-]archive-prealloc  --[no-]early-strip\n"
 			"  --[no-]parallel-compression  (default on for large zstd sections)\n"
 			"  --[no-]merge-debug-strings  (default on for eligible debug string tables)\n"
+			"  --[no-]direct-debug-strings (default on for large merged string tables)\n"
+			"  --[no-]simd-debug-strings   (default on for supported SIMD targets)\n"
+			"  --[no-]pipeline-debug-strings (overlap string merging with layout)\n"
 			"  --[no-]lazy-dso  --[no-]mmap-relocs  --[no-]simd-relocs  --[no-]reuse-output\n"
 			"  --[no-]fused-output  --[no-]stream-output  (default on, automatic thresholds)\n"
 			"  --stream-threshold-mb=N  --no-undefined  -z defs  -z undefs\n"
@@ -620,9 +623,11 @@ errc link_elf_invocation(
 	::fast_ld::core::fld_vec<::fast_ld::core::mapped_input_file> preopened_mfs(cfg.inputs.size());
 	::std::atomic<::std::size_t> first_open_err{~::std::size_t{0}};
 	{
+		// Opening a modest number of archives is cheap. Avoid creating a
+		// second pool whose workers would sleep throughout the actual link.
 		::std::size_t const open_threads{
-			cfg.thread_count ? cfg.thread_count : (cfg.inputs.size() <= 48u ? 1u :
-				::std::min<::std::size_t>(12u, ::fast_io::details::scheduler_os::cached_hardware_topology().logical_cpus))};
+			cfg.thread_count ? cfg.thread_count : (cfg.inputs.size() <= 128u ? 1u :
+				::std::min<::std::size_t>(32u, ::fast_io::details::scheduler_os::cached_hardware_topology().logical_cpus))};
 		::fast_ld::core::linker_thread_pool open_pool{open_threads};
 		open_pool.parallel_for_index(cfg.inputs.size(), [&](::std::size_t idx, ::std::size_t) noexcept {
 			if (skip_dup_cli_lib[idx] != 0u || first_open_err.load(::std::memory_order_relaxed) <= idx)

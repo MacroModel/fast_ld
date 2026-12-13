@@ -105,6 +105,9 @@ struct elf_link_config
 	bool early_strip{true};
 	bool parallel_compression{true};
 	bool merge_debug_strings{true};
+	bool direct_debug_strings{true};
+	bool simd_debug_strings{true};
+	bool pipeline_debug_strings{true};
 	bool mmap_relocs{true};
 	bool simd_relocs{true};
 	bool fused_output{true};
@@ -1039,6 +1042,9 @@ inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
 			toggle("--early-strip", "--no-early-strip", cfg.early_strip) ||
 			toggle("--parallel-compression", "--no-parallel-compression", cfg.parallel_compression) ||
 			toggle("--merge-debug-strings", "--no-merge-debug-strings", cfg.merge_debug_strings) ||
+			toggle("--direct-debug-strings", "--no-direct-debug-strings", cfg.direct_debug_strings) ||
+			toggle("--simd-debug-strings", "--no-simd-debug-strings", cfg.simd_debug_strings) ||
+			toggle("--pipeline-debug-strings", "--no-pipeline-debug-strings", cfg.pipeline_debug_strings) ||
 			toggle("--mmap-relocs", "--no-mmap-relocs", cfg.mmap_relocs) ||
 			toggle("--simd-relocs", "--no-simd-relocs", cfg.simd_relocs) ||
 			toggle("--fused-output", "--no-fused-output", cfg.fused_output) ||

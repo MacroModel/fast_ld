@@ -45,11 +45,76 @@ struct debug_string_map
 namespace linker_impl
 {
 
+// Unique strings in output order. The input mappings stay live until all
+// output tiles have been written, including partial strings at tile edges.
+struct debug_string_runs
+{
+	struct run
+	{
+		::std::byte const *source;
+		::std::uint32_t begin;
+		::std::uint32_t end;
+	};
+
+	::fast_ld::core::arena_span<run> spans{};
+
+	void write(::std::byte *dst, ::std::size_t begin, ::std::size_t end) const noexcept
+	{
+		auto const *last{spans.end()};
+		auto const *p{::std::lower_bound(spans.begin(), last, begin,
+			[](run const &r, ::std::size_t off) noexcept { return r.end <= off; })};
+		for (; p != last && p->begin < end; ++p)
+		{
+#if defined(__GNUC__) || defined(__clang__)
+			if (last - p > 20)
+			{
+				__builtin_prefetch(p[20].source, 0, 1);
+			}
+#endif
+			auto const lo{::std::max<::std::size_t>(p->begin, begin)};
+			auto const hi{::std::min<::std::size_t>(p->end, end)};
+			__builtin_memcpy(dst + (lo - begin), p->source + (lo - p->begin), hi - lo);
+		}
+	}
+};
+
 struct debug_string_pool
 {
 	::std::byte const *data{};
 	::std::size_t size{};
+	debug_string_runs runs{};
+	debug_string_map *maps{};
+	::std::uint64_t simd_bytes{};
 };
+
+// Only use exact lane masks. A word-at-a-time "has zero" test can also
+// mark a byte of value 1 following a NUL, which would split a valid name.
+#if ((defined(__GNUC__) || defined(__clang__)) && (defined(__SSE2__) || defined(__aarch64__))) || defined(_M_X64)
+inline constexpr bool has_debug_string_simd{true};
+#else
+inline constexpr bool has_debug_string_simd{false};
+#endif
+
+[[nodiscard]] FAST_LD_ALWAYS_INLINE inline ::std::uint64_t debug_zero_mask(char const *p) noexcept
+{
+#if defined(__AVX2__) && (defined(__GNUC__) || defined(__clang__))
+	using block [[gnu::vector_size(32)]] = char;
+	auto mask = [](char const *s) noexcept {
+		block v;
+		__builtin_memcpy(&v, s, sizeof(v));
+		return static_cast<::std::uint32_t>(__builtin_ia32_pmovmskb256(reinterpret_cast<block>(v == block{})));
+	};
+	return mask(p) | (static_cast<::std::uint64_t>(mask(p + 32)) << 32u);
+#else
+	auto const *s{reinterpret_cast<::std::uint8_t const *>(p)};
+	::std::uint64_t bits{};
+	for (unsigned i{}; i != 64u; i += 16u)
+	{
+		bits |= static_cast<::std::uint64_t>(::fast_ld::core::simd::swiss_match_group16(s + i, 0u)) << i;
+	}
+	return bits;
+#endif
+}
 
 // Group equal strings by hash. Producers own contiguous ranges of inputs,
 // consumers own disjoint hash shards. Both traverse input order within a
@@ -58,7 +123,8 @@ struct debug_string_pool
 	::fast_ld::core::fld_vec<elf_input_section *> const &inputs,
 	::fast_ld::core::fld_vec<elf_object_file> const &objects,
 	::fast_ld::core::linker_thread_pool &pool,
-	::fast_ld::core::concurrent_bump_arena &arena)
+	::fast_ld::core::concurrent_bump_arena &arena,
+	bool direct, bool simd)
 {
 	// Advise only fully owned, aligned ranges. Smaller and unaligned
 	// portions keep the platform default page policy.
@@ -78,7 +144,8 @@ struct debug_string_pool
 #endif
 	};
 	constexpr auto required{SHF_MERGE_V | SHF_STRINGS_V};
-	::std::uint64_t total{};
+	bool const vectorize{has_debug_string_simd && simd};
+	::std::uint64_t total{}, simd_bytes{};
 	for (auto const *sec : inputs)
 	{
 		if (sec->sh_type != SHT_PROGBITS_V || (sec->sh_flags & (required | SHF_ALLOC_V)) != required ||
@@ -89,6 +156,7 @@ struct debug_string_pool
 			return {};
 		}
 		total += sec->sh_size;
+		simd_bytes += sec->sh_size & ~63ULL;
 	}
 	if (inputs.size() < 2u || total > SIZE_MAX / (2u * sizeof(debug_string_map::piece)))
 	{
@@ -110,8 +178,16 @@ struct debug_string_pool
 				return;
 			}
 		}
-		::std::uint32_t count{};
-		for (::std::uint32_t n{}, len{static_cast<::std::uint32_t>(sec.sh_size)}; n < len; ++n)
+		::std::uint32_t count{}, n{};
+		auto const len{static_cast<::std::uint32_t>(sec.sh_size)};
+		if (vectorize)
+		{
+			for (; len - n >= 64u; n += 64u)
+			{
+				count += ::std::popcount(debug_zero_mask(reinterpret_cast<char const *>(sec.data + n)));
+			}
+		}
+		for (; n < len; ++n)
 		{
 			count += sec.data[n] == ::std::byte{};
 		}
@@ -134,6 +210,8 @@ struct debug_string_pool
 		::std::uint32_t end{};
 		::std::uint32_t base{};
 		::std::uint32_t bytes{};
+		::std::uint32_t unique{};
+		::std::uint32_t first_run{};
 	};
 	::std::size_t const shards{total < 65536u ? 1u : (total < 4194304u ? 16u : 128u)};
 	::std::size_t const jobs{::std::min(inputs.size(), shards)};
@@ -151,6 +229,22 @@ struct debug_string_pool
 	{
 		return {};
 	}
+	// The cost of a producer includes both bytes scanned and records emitted.
+	// Split only between files and preserve the existing order in every shard.
+	auto ranges{::std::make_unique<::std::size_t[]>(jobs + 1u)};
+	constexpr ::std::uint64_t record_cost{48u};
+	::std::uint64_t const work{total + record_cost * count};
+	::std::uint64_t done{};
+	::std::size_t file{};
+	for (::std::size_t j{1u}; j <= jobs; ++j)
+	{
+		while (file < inputs.size() && done < work * j / jobs)
+		{
+			done += inputs[file]->sh_size + record_cost * maps[file].count;
+			++file;
+		}
+		ranges[j] = file;
+	}
 	auto *pieces{arena.allocate_uninit_array<debug_string_map::piece>(count + inputs.size())};
 	auto *index{arena.allocate_uninit_array<::std::uint32_t>(index_count)};
 	hint_large_pages(pieces, (count + inputs.size()) * sizeof(*pieces));
@@ -161,25 +255,41 @@ struct debug_string_pool
 		maps[i].index = index;
 		pieces += maps[i].count + 1u;
 		index += ((inputs[i]->sh_size - 1u) >> 7u) + 1u;
-		inputs[i]->merged_strings = &maps[i];
 	}
 
 	pool.parallel_for_index(jobs, [&](::std::size_t j, ::std::size_t) noexcept {
 		auto *row{cursors.get() + shards * j};
-		for (auto k{inputs.size() * j / jobs}; k < inputs.size() * (j + 1u) / jobs; ++k)
+		for (auto k{ranges[j]}; k < ranges[j + 1u]; ++k)
 		{
 			auto &map{maps[k]};
 			auto const *data{reinterpret_cast<char const *>(inputs[k]->data)};
 			auto const size{static_cast<::std::uint32_t>(inputs[k]->sh_size)};
-			::std::uint32_t pos{};
-			for (::std::uint32_t i{}; i < map.count; ++i)
-			{
-				auto const *end{static_cast<char const *>(__builtin_memchr(data + pos, 0, size - pos))};
-				auto const len{static_cast<::std::uint32_t>(end - (data + pos))};
+			::std::uint32_t pos{}, cursor{}, i{};
+			auto emit = [&](::std::uint32_t end) noexcept {
+				auto const len{end - pos};
 				auto const h{static_cast<::std::uint32_t>(::fast_ld::core::symbol_hash64({data + pos, len}))};
-				map.pieces[i] = {pos, h};
+				map.pieces[i++] = {pos, h};
 				++row[(h >> 24u) & (shards - 1u)];
-				pos += len + 1u;
+				pos = end + 1u;
+			};
+			if (vectorize)
+			{
+				for (; size - cursor >= 64u; cursor += 64u)
+				{
+					auto mask{debug_zero_mask(data + cursor)};
+					while (mask)
+					{
+						emit(cursor + ::std::countr_zero(mask));
+						mask &= mask - 1u;
+					}
+				}
+			}
+			// pos may precede cursor when the last string spans a block boundary.
+			while (i < map.count)
+			{
+				auto const *end{static_cast<char const *>(__builtin_memchr(data + cursor, 0, size - cursor))};
+				emit(static_cast<::std::uint32_t>(end - data));
+				cursor = pos;
 			}
 			map.pieces[map.count] = {size, 0u};
 		}
@@ -204,7 +314,7 @@ struct debug_string_pool
 	hint_large_pages(records.get(), count * sizeof(record));
 	pool.parallel_for_index(jobs, [&](::std::size_t j, ::std::size_t) noexcept {
 		auto *row{cursors.get() + shards * j};
-		for (auto k{inputs.size() * j / jobs}; k < inputs.size() * (j + 1u) / jobs; ++k)
+		for (auto k{ranges[j]}; k < ranges[j + 1u]; ++k)
 		{
 			auto &map{maps[k]};
 			::std::uint32_t next{};
@@ -261,25 +371,50 @@ struct debug_string_pool
 				table[slot] = i + 1u;
 				r.hash_or_offset = bucket.bytes;
 				bucket.bytes += r.length;
+				++bucket.unique;
 			}
 		}
 	});
-	::std::size_t bytes{};
+	::std::size_t bytes{}, unique{};
 	for (::std::size_t b{}; b < shards; ++b)
 	{
 		buckets[b].base = static_cast<::std::uint32_t>(bytes);
+		buckets[b].first_run = static_cast<::std::uint32_t>(unique);
 		bytes += buckets[b].bytes;
+		unique += buckets[b].unique;
 	}
-	auto *out{arena.allocate_uninit_array<::std::byte>(bytes)};
-	hint_large_pages(out, bytes);
+	// Materializing a small pool, or one dominated by very short strings,
+	// costs less than retaining one descriptor for each unique string.
+	debug_string_runs runs{};
+	::std::byte *out{};
+	if (direct && bytes >= 1024u * 1024u && unique < bytes / sizeof(debug_string_runs::run))
+	{
+		// Each shard initializes its entire range. Let those workers touch
+		// the pages first instead of zeroing the run table on the caller.
+		runs.spans = {arena.allocate_uninit_array<debug_string_runs::run>(unique), unique};
+		hint_large_pages(runs.spans.data(), unique * sizeof(debug_string_runs::run));
+	}
+	else
+	{
+		out = arena.allocate_uninit_array<::std::byte>(bytes);
+		hint_large_pages(out, bytes);
+	}
 	pool.parallel_for_index(shards, [&](::std::size_t b, ::std::size_t) noexcept {
+		auto next{buckets[b].first_run};
 		for (auto i{buckets[b].begin}; i < buckets[b].end; ++i)
 		{
 			auto &r{records[i]};
 			r.hash_or_offset += buckets[b].base;
 			if (r.length != 0u)
 			{
-				__builtin_memcpy(out + r.hash_or_offset, r.str, r.length);
+				if (out)
+				{
+					__builtin_memcpy(out + r.hash_or_offset, r.str, r.length);
+				}
+				else
+				{
+					runs.spans[next++] = {r.str, r.hash_or_offset, r.hash_or_offset + r.length};
+				}
 			}
 		}
 	});
@@ -291,7 +426,7 @@ struct debug_string_pool
 			p.output = records[p.output].hash_or_offset;
 		}
 	});
-	return {out, bytes};
+	return {out, bytes, runs, maps, vectorize ? simd_bytes : 0u};
 }
 
 } // namespace linker_impl

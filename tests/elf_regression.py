@@ -144,6 +144,88 @@ _start: ret
                 hashes.add(hashlib.sha256(Path("lib.so").read_bytes()).digest())
         self.assertEqual(len(hashes), 1)
 
+    def test_large_debug_string_offsets(self):
+        # Deliberately vary the number of strings per input. A single string
+        # also crosses several 256 KiB hash tiles and a streaming boundary.
+        shared = b"shared-" + b"x" * (4 * 1024 * 1024 + 37)
+        expected = {shared, b""}
+        refs = []
+        objs = []
+        for i, count in enumerate((3, 9000, 31, 1, 45, 260, 64, 127, 128)):
+            names = [f"unit-{i}-{n}".encode() for n in range(count)]
+            names.extend(f"common-{n:05}".encode() for n in range(257))
+            names.extend([b"\x01\x01after-zero", b"z" * 63, b"y" * 64, b"w" * 65])
+            expected.update(names)
+            blob = b"\0".join(names) + b"\0"
+            start = len(blob)
+            Path("payload").write_bytes(blob + shared + b"\0\0")
+            compile_source(f"s{i}.S", f"""
+.section .debug_str,"MS",@progbits,1
+.Lpool: .incbin "payload"
+.section .debug_probe,"",@progbits
+.long .Lpool
+.long .Lpool+{start}
+.long .Lpool+{start + 262145}
+.long .Lpool+{start + len(shared) + 1}
+""")
+            objs.append(f"s{i}.o")
+            refs.append(names[0])
+        digests = set()
+        for threads, policy in ((1, "--no-fused-output"), (8, "--stream-threshold-mb=2"),
+                                (4, "--no-reuse-output"), (8, "--no-direct-debug-strings"),
+                                (0, "--no-pipeline-debug-strings"), (0, "--no-simd-debug-strings"),
+                                (0, "--pipeline-debug-strings")):
+            args = [f"--thread-count={threads}"] if threads else []
+            stats = run(FLD, "-shared", *objs, *args, policy,
+                        "--perf", "--build-id=fast", "-o", "out")
+            pool = elf_section("out", ".debug_str")
+            direct = 0 if policy == "--no-direct-debug-strings" else len(pool)
+            self.assertIn(f"merged / direct bytes: {len(pool)} / {direct}", stats)
+            if policy == "--stream-threshold-mb=2":
+                self.assertRegex(stats, r"fused / streaming\s*:\s*1 / 1")
+            if policy == "--no-simd-debug-strings":
+                self.assertRegex(stats, r"SIMD string bytes\s*:\s*0\b")
+            else:
+                self.assertRegex(stats, r"SIMD string bytes\s*:\s*[1-9]")
+            if threads or policy == "--no-pipeline-debug-strings":
+                self.assertRegex(stats, r"string pipeline\s*:\s*0\b")
+            self.assertEqual(len(pool), sum(len(n) + 1 for n in expected))
+            self.assertEqual(set(pool[:-1].split(b"\0")), expected)
+            offsets = list(struct.iter_unpack("<IIII", elf_section("out", ".debug_probe")))
+            self.assertEqual(len(offsets), len(refs))
+            for name, (first, common, interior, empty) in zip(refs, offsets):
+                self.assertTrue(pool.startswith(name + b"\0", first))
+                self.assertTrue(pool.startswith(shared + b"\0", common))
+                self.assertEqual(interior, common + 262145)
+                self.assertEqual(pool[empty], 0)
+            digests.add(hashlib.sha256(Path("out").read_bytes()).digest())
+        self.assertEqual(len(digests), 1)
+
+        # A file can contribute more than one .debug_str. The predicted list
+        # then omits a section, so offsets must come from the final list.
+        compile_source("extra.S", """
+.section .debug_str,"MS",@progbits,1,unique,1
+.Lone: .asciz "extra-one"
+.section .debug_str,"MS",@progbits,1,unique,2
+.Ltwo: .asciz "extra-two"
+.section .debug_extra,"",@progbits
+.long .Lone, .Ltwo
+""")
+        digests.clear()
+        for flag in ("--pipeline-debug-strings", "--no-pipeline-debug-strings"):
+            stats = run(FLD, "-shared", *objs, "extra.o", flag, "--perf",
+                        "--build-id=fast", "-o", "out")
+            if flag == "--pipeline-debug-strings" and "worker threads" in stats:
+                workers = int(stats.split("worker threads", 1)[1].splitlines()[0].split(":")[1])
+                if workers >= 4:
+                    self.assertRegex(stats, r"string pipeline\s*:\s*1\b")
+            pool = elf_section("out", ".debug_str")
+            first, second = struct.unpack("<II", elf_section("out", ".debug_extra"))
+            self.assertTrue(pool.startswith(b"extra-one\0", first))
+            self.assertTrue(pool.startswith(b"extra-two\0", second))
+            digests.add(hashlib.sha256(Path("out").read_bytes()).digest())
+        self.assertEqual(len(digests), 1)
+
     def test_relocatable_comdat(self):
         compile_source("main.c", "extern int f(void); int main(void){return f()!=42;}")
         compile_source("group.S", """
@@ -226,6 +308,7 @@ answer: .long 42
         compile_source("check.c", "int main(void){return 0;}", "-g")
         flags = ["lazy-dso", "mmap-relocs", "simd-relocs", "early-strip", "archive-prealloc",
                  "reuse-output", "stream-output", "fused-output", "merge-debug-strings",
+                 "direct-debug-strings", "simd-debug-strings", "pipeline-debug-strings",
                  "parallel-compression"]
         for prefix in ("", "no-"):
             run(CC, "--ld-path=" + FLD, "check.o", "-Wl,-S,--build-id=fast",
