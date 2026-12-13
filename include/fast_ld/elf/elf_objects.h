@@ -20,8 +20,10 @@
 namespace fast_ld::elf
 {
 
-/// @brief Binary-compatible with little-endian `Elf64_Rela` (`r_offset`, low-32 `r_type`, high-32 `r_sym`, `r_addend`),
-///        allowing zero-copy `arena_span<normalized_reloc const>` views directly into `mmap`ped 64-bit LE `.o` files!
+// ELF64 little-endian Rela layout. An ar member can start on a two-byte
+// boundary even when its relocation section is aligned within the object.
+// Tell the compiler that every field may require an unaligned load.
+#pragma pack(push, 1)
 struct normalized_reloc
 {
 	::std::uint64_t r_offset{};
@@ -29,7 +31,10 @@ struct normalized_reloc
 	::std::uint32_t r_sym{};
 	::std::int64_t r_addend{};
 };
-static_assert(sizeof(normalized_reloc) == 24u);
+#pragma pack(pop)
+static_assert(sizeof(normalized_reloc) == 24u && alignof(normalized_reloc) == 1u);
+static_assert(offsetof(normalized_reloc, r_type) == 8u && offsetof(normalized_reloc, r_sym) == 12u &&
+			  offsetof(normalized_reloc, r_addend) == 16u);
 
 struct eh_cie_piece
 {
@@ -638,7 +643,7 @@ template <elf_machine_target Target>
 [[nodiscard]] inline bool parse_elf_object_file(
 	elf_object_file &obj,
 	::fast_ld::core::concurrent_bump_arena &arena,
-	link_diagnostic &diag, bool skip_debug = false) noexcept
+	link_diagnostic &diag, bool skip_debug = false, bool mmap_relocs = true) noexcept
 {
 	using Traits = elf_arch_traits<Target>;
 	constexpr bool Is64{Traits::is_64};
@@ -947,8 +952,8 @@ template <elf_machine_target Target>
 				::std::size_t const prev{tsec.relocs.size()};
 				if constexpr (Is64 && !IsBE && (::std::endian::native == ::std::endian::little))
 				{
-					// Zero-copy fast path: `normalized_reloc` is byte-for-byte identical to little-endian `Elf64_Rela`!
-					if (prev == 0u && (reinterpret_cast<::std::uintptr_t>(sec.data) & (alignof(normalized_reloc) - 1u)) == 0u) [[likely]]
+					// A second table for this section still needs concatenation.
+					if (mmap_relocs && prev == 0u) [[likely]]
 					{
 						tsec.relocs = {reinterpret_cast<normalized_reloc const *>(sec.data), cnt};
 						continue;

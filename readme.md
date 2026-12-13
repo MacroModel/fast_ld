@@ -62,7 +62,7 @@ flowchart LR
 
     subgraph P3["3. Single-Pass Cache-Resident Fused Output Engine"]
         C1["<= 64 MiB: Anonymous Hugepage Buffer + Single pwrite + fast_exit(0)"]
-        C2["64 MiB..24 GiB: MADV_HUGEPAGE Large-Folio MAP_SHARED + Fused 4-MiB L3 Tile"]
+        C2["64 MiB..24 GiB: MAP_SHARED + hash-aligned tiles for eligible debug sections"]
         C3[">= 24 GiB (80+ GiB): O(1)-RAM Out-of-Core Sliding Windows + MADV_DONTNEED"]
     end
 
@@ -74,14 +74,13 @@ Before section relocation begins, each worker thread pre-bakes a compact, dense 
 
 During relocation patching, `apply_*_relocs_dwl_simd` processes contiguous runs of dominant relocations (`R_X86_64_PC32`/`PLT32`/`64`/`32S`, `R_AARCH64_CALL26`/`JUMP26`/`ADR_PREL_PG_HI21`/`ABS64`, `IMAGE_REL_AMD64_REL32`/`ADDR64`, Mach-O `X86_64_RELOC_BRANCH`/`ARM64_RELOC_BRANCH26`, Wasm 5-byte `PDEP` SLEB128/ULEB128, and UNIX `a.out` `pcrel32`/`abs32`) in **16-wide (512-bit), 8-wide (256-bit), or 4-wide (128-bit) SIMD batches** with zero hash lookups and zero `switch` branches in the hot loop.
 
-### 2.2 Single-Pass L2/L3-Resident Fused Scatter + Relocation + Merkle `--build-id`
-Instead of three DRAM passes, `fast_ld` partitions large outputs into **`4 MiB` cache-resident tiles** (aligned to BLAKE3 `256 KiB` / SHA-256 `1 MiB` Merkle boundaries):
-1. Worker thread $t$ copies input sections intersecting tile $k$ into the `4 MiB` L3-resident tile.
-2. Immediately applies `DWL-SIMD` relocations **while the tile's cache lines are still hot in L2/L3**.
-3. Immediately hashes the completed `256 KiB` / `1 MiB` sub-blocks into the Merkle `--build-id` tree **before the lines ever spill to DRAM**.
+### 2.2 Fused ELF output and build IDs
 
-Total DRAM traffic drops to the theoretical information-theoretic minimum:
-$$T_{\text{fast\_ld}}(S) = S_{\text{in,read}} + S_{\text{out,write}} \quad (\text{Zero DRAM re-reads!})$$
+On little-endian hosts, `fld` can read ELF64 little-endian RELA records directly from a mapped file. Members of an `ar` archive need only two-byte alignment. The 24-byte relocation view permits unaligned field loads, so these members can share the same path as standalone objects. Additional tables targeting the same section are concatenated in the arena.
+
+For large, uncompressed, non-allocated sections on POSIX, each worker copies a tile, applies its relocations and computes its portion of the build ID. Tiles match one BLAKE3 subtree (256 KiB) or one SHA/MD5 shard (1 MiB). For sections that fit in one tile, the worker uses the ordinary whole-section relocation routine without checking offset order. Split sections use a bounded search for sorted relocations and a scan for unsorted ones. The boundary path handles patches that span two tiles.
+
+This reduces temporary storage and improves cache locality. Actual memory traffic depends on the inputs, cache hierarchy and worker count.
 
 ### 2.3 $O(1)$-Memory Out-of-Core Sliding-Window Streaming (`80+ GiB` in `< 5 GiB` RAM)
 For ultra-large debug binaries (`80.01 GiB` LLVM DWARF64), `out_of_core_stream_file` keeps only the compact `SHF_ALLOC` runtime image (`head_buf`) and `.symtab`/`.strtab`/`Shdr` (`tail_buf`) in RAM, streaming the `79+ GiB` non-alloc `.debug_*` middle zone through bounded sliding windows while issuing `MADV_DONTNEED` on consumed input object pages. Peak RSS drops from **`62.46 GiB` / `56.73 GiB`** down to **`4.61 GiB`** (`13.55x` reduction).
@@ -98,8 +97,9 @@ These optimizations are enabled by default on eligible inputs. Each accepts its 
 
 | Option | Effect |
 |---|---|
-| `--archive-prealloc` | Reserve symbol and COMDAT slots based on archive definitions. Growth remains available with this disabled. |
+| `--archive-prealloc` | Reserve symbol and COMDAT slots based on archive globals and definitions. Growth remains available with this disabled. |
 | `--lazy-dso` | Probe GNU hash tables directly for small links without LTO when supported by the input DSO. |
+| `--mmap-relocs` | Read eligible ELF64 little-endian RELA tables in place. Disable to materialize relocation records in the arena. |
 | `--simd-relocs` | Use vector relocation batches on x86-64 and AArch64. The scalar path keeps the symbol lookup table. |
 | `--early-strip` | Skip parsing debug payloads and normalizing their relocations when `-S` or `-s` already discards them. |
 | `--reuse-output` | Permit in-place updates of eligible existing files. Use `--no-reuse-output` for a separate output file followed by replacement. |
@@ -366,7 +366,7 @@ Building `fast_ld` automatically stages two zero-configuration drop-in replaceme
 
 ### 7.1 Build Instructions
 
-`fast_ld` automatically fetches its `fast_io` dependency at configure time via CMake `FetchContent` pinned to an **explicit immutable commit SHA** (`FAST_LD_FAST_IO_GIT_TAG`, currently `f36a2a120a8be40ff552f53011f0e476944bb57c` from `https://github.com/MacroModel/fast_io_new.git`), ensuring 100% reproducible builds without floating branch drift or vendored headers:
+CMake fetches [fast_io](https://github.com/MacroModel/fast_io_new) at the commit selected by `FAST_LD_FAST_IO_GIT_TAG`. The default is `37ea3f7a720bea777b7a6ddd2171af9f2f6340a6` on x86 and `f36a2a120a8be40ff552f53011f0e476944bb57c` on other architectures. The latter uses an AArch64 inline assembly constraint in its SSE2 path.
 
 ```bash
 # Default build (automatically fetches pinned fast_io commit via CMake FetchContent):

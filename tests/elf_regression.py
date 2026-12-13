@@ -47,6 +47,55 @@ class ElfRegression(unittest.TestCase):
             hashes.add(hashlib.sha256(Path("app").read_bytes()).digest())
         self.assertEqual(len(hashes), 1)
 
+    def test_unaligned_archive_relocations(self):
+        compile_source("main.c", "extern int f(void); int main(void){return f()!=42;}")
+        compile_source("f.S", """
+.text
+.globl f
+f: mov table(%rip),%rax
+mov (%rax),%eax
+ret
+.data
+answer: .long 42
+table:
+.rept 32
+.quad answer
+.endr
+.section .note.GNU-stack,"",@progbits
+""")
+        # No archive index. The first ELF object starts after 8 + 60 bytes.
+        run("ar", "rcS", "lib.a", "f.o")
+        self.assertEqual(Path("lib.a").read_bytes().index(b"\x7fELF") % 8, 4)
+        hashes = set()
+        for policy in ("--mmap-relocs", "--no-mmap-relocs"):
+            run(CC, "--ld-path=" + FLD, "main.o", "-Wl,--whole-archive", "lib.a",
+                "-Wl,--no-whole-archive,--build-id=fast," + policy, "-o", "app")
+            run("./app")
+            hashes.add(hashlib.sha256(Path("app").read_bytes()).digest())
+        self.assertEqual(len(hashes), 1)
+
+    def test_streamed_relocation_boundaries(self):
+        # Unsorted relocations spanning 256 KiB and 1 MiB tile boundaries.
+        compile_source("tiles.S", """
+.text
+.globl _start
+_start: ret
+.section .debug_tiles,"",@progbits
+.balign 1048576
+.zero 4194304
+.reloc 2097149, R_X86_64_64, _start+7
+.reloc 1310717, R_X86_64_64, _start+3
+.reloc 3145730, R_X86_64_64, _start+11
+""")
+        for algo in ("fast", "sha256", "sha1", "md5", "none"):
+            cmd = [FLD, "tiles.o", "-o", "out", "--build-id=" + algo]
+            run(*cmd, "--no-fused-output", "--no-mmap-relocs")
+            reference = Path("out").read_bytes()
+            stats = run(*cmd, "--perf", "--stream-threshold-mb=2", "--thread-count=4")
+            self.assertRegex(stats, r"fused / streaming\s*:\s*1 / 1")
+            self.assertEqual(hashlib.sha256(Path("out").read_bytes()).digest(),
+                             hashlib.sha256(reference).digest(), algo)
+
     def test_relocatable_comdat(self):
         compile_source("main.c", "extern int f(void); int main(void){return f()!=42;}")
         compile_source("group.S", """
@@ -122,7 +171,7 @@ answer: .long 42
 
     def test_switches(self):
         compile_source("check.c", "int main(void){return 0;}", "-g")
-        flags = ["lazy-dso", "simd-relocs", "early-strip", "archive-prealloc",
+        flags = ["lazy-dso", "mmap-relocs", "simd-relocs", "early-strip", "archive-prealloc",
                  "reuse-output", "stream-output", "fused-output"]
         for prefix in ("", "no-"):
             run(CC, "--ld-path=" + FLD, "check.o", "-Wl,-S,--build-id=fast",

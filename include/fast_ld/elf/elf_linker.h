@@ -216,7 +216,7 @@ template <elf_machine_target Target>
 		link_diagnostic ldiag{};
 		bool const ok{
 			objects[i].alive.load(::std::memory_order_relaxed)
-				? parse_elf_object_file<Target>(objects[i], arena, ldiag, skip_debug)
+				? parse_elf_object_file<Target>(objects[i], arena, ldiag, skip_debug, cfg.mmap_relocs)
 				: scan_elf_lazy_global_defs<Target>(objects[i], arena, ldiag)};
 		if (!ok)
 		{
@@ -803,7 +803,7 @@ template <elf_machine_target Target>
 					if (!objects[idx].full_parsed)
 					{
 						link_diagnostic ldiag{};
-						if (!parse_elf_object_file<Target>(objects[idx], arena, ldiag, skip_debug))
+						if (!parse_elf_object_file<Target>(objects[idx], arena, ldiag, skip_debug, cfg.mmap_relocs))
 						{
 							if (!wave_parse_failed.exchange(true, ::std::memory_order_acq_rel))
 							{
@@ -1235,7 +1235,7 @@ template <elf_machine_target Target>
 			nobj.raw_size = lto_objs[li].size;
 			nobj.alive.store(true, ::std::memory_order_relaxed);
 			link_diagnostic ldiag{};
-			if (!parse_elf_object_file<Target>(nobj, arena, ldiag, skip_debug))
+			if (!parse_elf_object_file<Target>(nobj, arena, ldiag, skip_debug, cfg.mmap_relocs))
 			{
 				if (!lto_parse_failed.exchange(true, ::std::memory_order_acq_rel))
 				{
@@ -1303,7 +1303,7 @@ template <elf_machine_target Target>
 			}
 			if (pull)
 			{
-				if (!obj.full_parsed && !parse_elf_object_file<Target>(obj, arena, diag, skip_debug))
+				if (!obj.full_parsed && !parse_elf_object_file<Target>(obj, arena, diag, skip_debug, cfg.mmap_relocs))
 				{
 					return false;
 				}
@@ -4568,8 +4568,7 @@ template <elf_machine_target Target>
 			stream_end > stream_beg &&
 			(stream_end - stream_beg) >= min_stream_span &&
 			total_file_bytes > stream_end};
-		// Single-pass 32-core `4 MiB` L3-tiled scatter + fused L2/L3 BLAKE3/SHA `--build-id` activates at `>= 128 MiB`
-		// (using 1 contiguous `MAP_SHARED + MADV_HUGEPAGE` region for `< 24 GiB` and `4 GiB` sliding windows for `>= 24 GiB`!):
+		// Large outputs can fuse relocation and hashing even without sliding windows.
 		bool const use_fused_large_nonalloc{
 			use_out_of_core_stream ||
 			(cfg.fused_output && cfg.debug_compression == 0u && total_file_bytes >= (128ULL * 1024ULL * 1024ULL) &&
@@ -4964,14 +4963,7 @@ template <elf_machine_target Target>
 			});
 		}
 
-		pool.parallel_for_index(flat_write_isecs.size(), [&](::std::size_t wi, ::std::size_t) noexcept {
-			elf_input_section const *isec{flat_write_isecs[wi]};
-			output_section_desc const &osec{out_secs[isec->out_sec_idx]};
-			::std::byte *sec_dst{base + osec.file_offset + isec->out_sec_offset};
-			if (isec->data != nullptr && isec->sh_size != 0u)
-			{
-				__builtin_memcpy(sec_dst, isec->data, static_cast<::std::size_t>(isec->sh_size));
-			}
+		auto relocate_whole_section = [&](elf_input_section const *isec, ::std::byte *sec_dst) noexcept {
 			if (isec->relocs.empty())
 			{
 				return;
@@ -5023,14 +5015,22 @@ template <elf_machine_target Target>
 					}
 					apply_reloc_at_loc(isec, obj, nr, sec_dst + nr.r_offset, sec_dst);
 				}
-			} }, 32u);
+			}
+		};
+
+		pool.parallel_for_index(flat_write_isecs.size(), [&](::std::size_t wi, ::std::size_t) noexcept {
+			elf_input_section const *isec{flat_write_isecs[wi]};
+			output_section_desc const &osec{out_secs[isec->out_sec_idx]};
+			::std::byte *sec_dst{base + osec.file_offset + isec->out_sec_offset};
+			if (isec->data != nullptr && isec->sh_size != 0u)
+			{
+				__builtin_memcpy(sec_dst, isec->data, static_cast<::std::size_t>(isec->sh_size));
+			}
+			relocate_whole_section(isec, sec_dst);
+		}, 32u);
 
 #if !defined(_WIN32)
-		// 5.2B Out-of-Core Streaming Engine for multi-GiB / `80+ GiB` LLVM-Debug non-alloc `.debug_*` sections:
-		//      - Renders `4 MiB` L3-resident scratch tiles across 16 cores (with 64-byte pre/post relocation guards)
-		//      - Fuses single-pass AVX2/AVX-512 BLAKE3 / SHA `--build-id` subtree hashing while tile is hot in L2/L3
-		//      - Streams out via `pwrite`, drops consumed input `.debug_*` pages (`MADV_DONTNEED`), and evicts written
-		//        `256 MiB` output windows (`sync_file_range` + `POSIX_FADV_DONTNEED`) to stay `< 2 GiB` RSS inside 64 GiB cgroups!
+		// Copy, relocate and hash non-allocated sections while each tile is hot.
 		if (use_fused_large_nonalloc)
 		{
 			struct nonalloc_stream_entry
@@ -5101,9 +5101,18 @@ template <elf_machine_target Target>
 						return a.file_beg < b.file_beg;
 					});
 			}
+			bool const is_blake3_hash{
+				cfg.build_id == ::fast_ld::core::build_id_kind::fast ||
+				cfg.build_id == ::fast_ld::core::build_id_kind::blake3 ||
+				cfg.build_id == ::fast_ld::core::build_id_kind::uuid};
+			// Each tile covers exactly one hash subtree or shard. Both divide
+			// stream_align, so no tile straddles a sliding-window boundary.
+			::std::size_t const tile_bytes{is_blake3_hash ? 256u * 1024u : 1024u * 1024u};
 			pool.parallel_for_index(nonalloc_entries.size(), [&](::std::size_t ni, ::std::size_t) noexcept {
 				auto &ent{nonalloc_entries[ni]};
-				if (ent.isec == nullptr || ent.isec->relocs.size() < 2u)
+				// Only split sections use binary search on relocation offsets.
+				if (ent.isec == nullptr || ent.isec->relocs.size() < 2u ||
+					ent.file_beg / tile_bytes == (ent.file_end - 1u) / tile_bytes)
 				{
 					return;
 				}
@@ -5122,10 +5131,6 @@ template <elf_machine_target Target>
 				idx_build_id != 0xFFFFFFFFu && build_id_len != 0u &&
 				cfg.build_id != ::fast_ld::core::build_id_kind::none &&
 				cfg.build_id != ::fast_ld::core::build_id_kind::hex_custom};
-			bool const is_blake3_hash{
-				cfg.build_id == ::fast_ld::core::build_id_kind::fast ||
-				cfg.build_id == ::fast_ld::core::build_id_kind::blake3 ||
-				cfg.build_id == ::fast_ld::core::build_id_kind::uuid};
 			if (want_stream_hash)
 			{
 				if (is_blake3_hash)
@@ -5154,7 +5159,6 @@ template <elf_machine_target Target>
 				}
 			}
 
-			constexpr ::std::size_t tile_bytes{4ULL * 1024ULL * 1024ULL}; // 4 MiB L3 tile
 			auto render_nonalloc_window = [&](::std::uint64_t win_beg, ::std::uint64_t win_end,
 											  ::std::byte *win_mid, bool allow_input_evict) noexcept {
 				::std::uint64_t filled_upto{win_beg};
@@ -5214,7 +5218,11 @@ template <elf_machine_target Target>
 
 					elf_object_file const &obj{objects[isec->file_id]};
 					auto const &rels{isec->relocs};
-					if (!rels.empty())
+					if (!rels.empty() && sec_fbeg >= win_beg && sec_fend <= win_end)
+					{
+						relocate_whole_section(isec, win_mid + (sec_fbeg - win_beg));
+					}
+					else if (!rels.empty())
 					{
 						auto apply_window_reloc = [&](normalized_reloc const &nr) noexcept {
 							if (nr.r_offset >= isec->sh_size)
@@ -5419,9 +5427,7 @@ template <elf_machine_target Target>
 				render_nonalloc_window(stream_end, non_alloc_zone_end_off, tail_dst, false);
 			}
 
-			// Single-pass 32-core `4 MiB` L3-tiled scatter + fused L2/L3 AVX2/AVX-512 BLAKE3/SHA subtree hashing:
-			// - `< 24 GiB` (`!use_out_of_core_stream`): renders directly into 1 contiguous `MAP_SHARED + MADV_HUGEPAGE` region (`0` `munmap` / window barriers!).
-			// - `>= 24 GiB` (`use_out_of_core_stream`): streams `4 GiB` sliding `MAP_SHARED + MADV_HUGEPAGE` windows with `MADV_SEQUENTIAL` kernel readahead (`RSS < 4.5 GiB`!).
+			// Use a single mapping or a sequence of 4 GiB sliding windows.
 			::std::uint64_t const total_mid_bytes{stream_end - stream_beg};
 			::std::uint64_t const win_span{
 				use_out_of_core_stream ? (4ULL * 1024ULL * 1024ULL * 1024ULL) : total_mid_bytes};
