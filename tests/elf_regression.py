@@ -1,0 +1,168 @@
+"""Run with python3 tests/elf_regression.py /path/to/fld on x86-64 Linux."""
+import hashlib
+import os
+from pathlib import Path
+import struct
+import subprocess
+import zlib
+import sys
+import tempfile
+import unittest
+
+FLD = str(Path(sys.argv.pop(1)).resolve())
+CC = os.environ.get("CLANG", "clang")
+
+
+def run(*args, fail=False):
+    p = subprocess.run(args, text=True, capture_output=True, timeout=30)
+    if (p.returncode != 0) != fail or p.returncode < 0:
+        raise AssertionError(f"{' '.join(args)} returned {p.returncode}\n{p.stderr}")
+    return p.stderr if fail else p.stdout
+
+
+def compile_source(name, code, *flags):
+    Path(name).write_text(code)
+    run(CC, "-c", "-fPIC", *flags, name, "-o", name.split(".")[0] + ".o")
+
+
+class ElfRegression(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=Path.cwd())
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(tmp.name)
+
+    def test_archive_growth(self):
+        # Force multiple overflow pages as well as the normal preallocation path.
+        compile_source("root.c", "extern int f(void); int main(void){return f()!=42;}")
+        compile_source("a.c", "extern int g(void); int f(void){return g();}\n" +
+                       "".join(f"int value{i}={i};\n" for i in range(4096)))
+        compile_source("b.c", "int g(void){return 42;}")
+        run("ar", "rcs", "libtest.a", "a.o", "b.o")
+        hashes = set()
+        for policy in ("--archive-prealloc", "--no-archive-prealloc"):
+            run(CC, "--ld-path=" + FLD, "root.o", "libtest.a", "-Wl," + policy, "-o", "app")
+            run("./app")
+            self.assertEqual(run("nm", "app").count(" value"), 4096)
+            hashes.add(hashlib.sha256(Path("app").read_bytes()).digest())
+        self.assertEqual(len(hashes), 1)
+
+    def test_relocatable_comdat(self):
+        compile_source("main.c", "extern int f(void); int main(void){return f()!=42;}")
+        compile_source("group.S", """
+.section .text.f,"axG",@progbits,f,comdat
+.globl f
+f: mov answer(%rip),%eax
+ret
+.section .rodata.f,"aG",@progbits,f,comdat
+answer: .long 42
+.section .note.GNU-stack,"",@progbits
+""")
+        run(FLD, "-r", "main.o", "group.o", "group.o", "-o", "partial.o")
+        groups = run("readelf", "-g", "partial.o")
+        self.assertEqual(groups.count("COMDAT"), 1)
+        self.assertIn(".rela.text.f", groups)
+        run(CC, "-fuse-ld=lld", "partial.o", "group.o", "-o", "app")
+        run("./app")
+
+    def test_local_signatures(self):
+        for i in (1, 2):
+            compile_source(f"item{i}.S", f"""
+.section .rodata.item,"aG",@progbits,sig{i},comdat
+.long {i}
+""")
+        run(FLD, "-r", "item1.o", "item2.o", "-o", "both.o")
+        groups = run("readelf", "-g", "both.o")
+        self.assertIn("sig1", groups)
+        self.assertIn("sig2", groups)
+        self.assertEqual(groups.count(".rodata.item"), 2)
+        run("ld.lld", "-r", "both.o", "item1.o", "-o", "again.o")
+        self.assertEqual(run("readelf", "-g", "again.o").count("COMDAT"), 2)
+
+    def test_options(self):
+        compile_source("undef.c", "extern int missing(void); int f(void){return missing();}")
+        cmd = [FLD, "-shared", "undef.o", "-o", "lib.so"]
+        run(*cmd)
+        for flags in (["--no-undefined"], ["-z", "defs"], ["-zdefs"]):
+            self.assertIn("missing", run(*cmd, *flags, fail=True))
+        run(*cmd, "-z", "defs", "-z", "undefs")
+        for flags in (["--unknown-option"], ["-z", "invented"], ["--compress-debug-sections=bogus"],
+                      ["--build-id=bad"], ["--thread-count=wrong"], ["--compress-debug-sections=zstd:23"], ["--stream-threshold-mb=1"], ["--pop-state"], ["--hash-style=bad"],
+                      ["--gdb-index"], ["--orphan-handling=warn"], ["--icf=bad"], ["-L"]):
+            run(*cmd, *flags, fail=True)
+        compile_source("weak.c", "extern int w(void) __attribute__((weak)); int f(void){return w ? w() : 0;}")
+        run(FLD, "--no-undefined", "-shared", "weak.o", "-o", "weak.so")
+
+    def test_compression(self):
+        compile_source("debug.c", "int main(void){return 0;}\n" +
+                       "".join(f"int item{i}={i};\n" for i in range(1024)), "-gdwarf-4")
+        for mode in ("-r", "-shared"):
+            for algo in ("none", "zlib", "zstd", "zlib:6", "zstd:3"):
+                run(FLD, mode, "debug.o", "--compress-debug-sections=" + algo, "-o", algo)
+                run("llvm-dwarfdump", "--verify", algo)
+                if algo == "zlib":
+                    def debug_info(path):
+                        data = Path(path).read_bytes()
+                        offset = struct.unpack_from("<Q", data, 40)[0]
+                        n, strings = struct.unpack_from("<HH", data, 60)
+                        headers = list(struct.iter_unpack("<IIQQQQIIQQ", data[offset:offset + n * 64]))
+                        start = headers[strings][4]
+                        for h in headers:
+                            if data.startswith(b".debug_info\0", start + h[0]):
+                                return data[h[4]:h[4] + h[5]]
+                        self.fail("missing .debug_info")
+
+                    raw, encoded = debug_info("none"), debug_info("zlib")
+                    self.assertEqual(struct.unpack_from("<IIQ", encoded), (1, 0, len(raw)))
+                    self.assertEqual(zlib.decompress(encoded[24:]), raw)
+                if algo != "none":
+                    self.assertLess(Path(algo).stat().st_size, Path("none").stat().st_size)
+                    self.assertIn(" C ", next(line for line in run("readelf", "-WS", algo).splitlines()
+                                               if " .debug_info " in line))
+
+    def test_switches(self):
+        compile_source("check.c", "int main(void){return 0;}", "-g")
+        flags = ["lazy-dso", "simd-relocs", "early-strip", "archive-prealloc",
+                 "reuse-output", "stream-output", "fused-output"]
+        for prefix in ("", "no-"):
+            run(CC, "--ld-path=" + FLD, "check.o", "-Wl,-S,--build-id=fast",
+                *["-Wl,--" + prefix + name for name in flags], "-o", "app")
+            run("./app")
+            self.assertNotIn(".debug_info", run("readelf", "-WS", "app"))
+            if not prefix:
+                reference = Path("app").read_bytes()
+                Path("app").write_bytes(b"\xa5" * len(reference))
+                run(CC, "--ld-path=" + FLD, "check.o", "-Wl,-S,--build-id=fast", "-o", "app")
+            self.assertEqual(hashlib.sha256(Path("app").read_bytes()).digest(),
+                             hashlib.sha256(reference).digest())
+
+    def test_immediate_exec(self):
+        # Cross the 64 MiB shared-mapping cutoff. Do not retry ETXTBSY.
+        compile_source("main.c", "int main(void){return 0;}")
+        compile_source("large.S", """
+.section .rodata,"a",@progbits
+.zero 68157440
+.section .note.GNU-stack,"",@progbits
+""")
+        for _ in range(8):
+            run(CC, "--ld-path=" + FLD, "main.o", "large.o", "-Wl,--thread-count=8", "-o", "app")
+            self.assertGreater(Path("app").stat().st_size, 64 * 1024 * 1024)
+            run("./app")
+
+    def test_reproducibility(self):
+        objs = []
+        for i in range(48):
+            compile_source(f"f{i}.c", "".join(f"int x{i}_{j}={j};\n" for j in range(80)))
+            objs.append(f"f{i}.o")
+        for mode in ("-shared", "-r"):
+            hashes = set()
+            for threads in (1, 8, 4, 8):
+                if Path("out").exists():
+                    Path("out").write_bytes(b"\xa5" * Path("out").stat().st_size)
+                run(FLD, mode, f"--thread-count={threads}", "--build-id=fast", *objs, "-o", "out")
+                hashes.add(hashlib.sha256(Path("out").read_bytes()).digest())
+            self.assertEqual(len(hashes), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

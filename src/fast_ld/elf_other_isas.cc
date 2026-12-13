@@ -197,17 +197,23 @@ errc link_elf_invocation(
 
 	if (cfg.print_version_only && cfg.inputs.empty())
 	{
-		::fast_io::io::println(active_version_banner());
+		::fast_io::io::println(::fast_io::out(), active_version_banner());
 		return errc::ok;
 	}
 	if (cfg.print_help_only)
 	{
-		::fast_io::io::println(active_version_banner(), "\nUsage: fld [options] file...");
+		::fast_io::io::println(::fast_io::out(), active_version_banner(), "\nUsage: fld [options] file...\n"
+			"  --thread-count=N  --no-threads  --perf\n"
+			"  --[no-]archive-prealloc  --[no-]early-strip\n"
+			"  --[no-]lazy-dso  --[no-]simd-relocs  --[no-]reuse-output\n"
+			"  --[no-]fused-output  --[no-]stream-output  (default on, automatic thresholds)\n"
+			"  --stream-threshold-mb=N  --no-undefined  -z defs  -z undefs\n"
+			"  --compress-debug-sections=none|zlib[:0..9]|zstd[:1..22]");
 		return errc::ok;
 	}
 	if (cfg.print_version_only)
 	{
-		::fast_io::io::println(active_version_banner());
+		::fast_io::io::println(::fast_io::out(), active_version_banner());
 	}
 
 	::fast_ld::core::library_search_cache lib_cache{};
@@ -613,7 +619,8 @@ errc link_elf_invocation(
 	::std::atomic<::std::size_t> first_open_err{~::std::size_t{0}};
 	{
 		::std::size_t const open_threads{
-			(cfg.thread_count == 0u && cfg.inputs.size() <= 48u) ? 1u : cfg.thread_count};
+			cfg.thread_count ? cfg.thread_count : (cfg.inputs.size() <= 48u ? 1u :
+				::std::min<::std::size_t>(12u, ::fast_io::details::scheduler_os::cached_hardware_topology().logical_cpus))};
 		::fast_ld::core::linker_thread_pool open_pool{open_threads};
 		open_pool.parallel_for_index(cfg.inputs.size(), [&](::std::size_t idx, ::std::size_t) noexcept {
 			if (skip_dup_cli_lib[idx] != 0u || first_open_err.load(::std::memory_order_relaxed) <= idx)

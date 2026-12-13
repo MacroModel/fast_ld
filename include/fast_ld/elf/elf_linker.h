@@ -116,7 +116,7 @@ template <elf_machine_target Target>
 	::fast_ld::core::fld_vec<::std::uint32_t> bitcode_prio{};
 	::std::size_t live_obj_count{};
 	::std::size_t live_obj_bytes{};
-	::std::size_t lazy_obj_count{};
+	::std::size_t lazy_obj_count{}, lazy_obj_bytes{};
 
 	for (auto const &it : loaded_items)
 	{
@@ -140,6 +140,7 @@ template <elf_machine_target Target>
 			else
 			{
 				++lazy_obj_count;
+				lazy_obj_bytes += it.size;
 			}
 		}
 		else if (it.is_dso)
@@ -174,13 +175,35 @@ template <elf_machine_target Target>
 			else
 			{
 				++lazy_obj_count;
+				lazy_obj_bytes += it.size;
 			}
 		}
 	}
 
-	::fast_ld::core::linker_thread_pool pool{
-		::fast_ld::core::linker_thread_pool::choose_adaptive_threads(
-			cfg.thread_count, live_obj_count + (lazy_obj_count / 256u), live_obj_bytes, !bitcodes.empty())};
+	// A small driver link often brings in hundreds of unused libgcc members.
+	// Account for archive bytes without charging every lazy member as a live TU.
+	::std::size_t const estimated_bytes{live_obj_bytes + lazy_obj_bytes / 4u};
+	auto threads{::fast_ld::core::linker_thread_pool::choose_adaptive_threads(
+		cfg.thread_count, live_obj_count + lazy_obj_count / 256u, estimated_bytes, !bitcodes.empty())};
+	if (!cfg.thread_count && bitcodes.empty())
+	{
+		if (live_obj_count <= 8u && live_obj_bytes <= 512u * 1024u && lazy_obj_bytes <= 8u * 1024u * 1024u)
+		{
+			threads = 1u;
+		}
+		else if (estimated_bytes <= 16u * 1024u * 1024u)
+		{
+			threads = ::std::min<::std::size_t>(threads, 12u);
+		}
+		else if (lazy_obj_bytes >= (2ULL << 30u) && lazy_obj_bytes > live_obj_bytes)
+		{
+			// Large archive links spend much of their time faulting and copying
+			// mapped pages. Avoid oversubscribing memory bandwidth by default.
+			threads = ::std::min<::std::size_t>(threads, 16u);
+		}
+	}
+	bool const skip_debug{cfg.early_strip && (cfg.strip_debug || cfg.strip_all)};
+	::fast_ld::core::linker_thread_pool pool{threads};
 
 	// Phase 1A: Parse live `.o` files fully; scan lazy `.a` / `--start-lib` members lightly (full parse on demand when extracted)!
 	::std::atomic<bool> parse_failed{false};
@@ -193,7 +216,7 @@ template <elf_machine_target Target>
 		link_diagnostic ldiag{};
 		bool const ok{
 			objects[i].alive.load(::std::memory_order_relaxed)
-				? parse_elf_object_file<Target>(objects[i], arena, ldiag)
+				? parse_elf_object_file<Target>(objects[i], arena, ldiag, skip_debug)
 				: scan_elf_lazy_global_defs<Target>(objects[i], arena, ldiag)};
 		if (!ok)
 		{
@@ -261,15 +284,18 @@ template <elf_machine_target Target>
 		}
 	}
 
-	// Size concurrent symbol table tightly over actual live `.o` + bitcode globals (never pre-inserting unused DSO or lazy archive symbols)!
+	// Reserve for lazy definitions without interning them. Overflow pages cover late references and LTO.
+	::std::size_t lazy_defs{}, live_groups{};
 	::std::size_t raw_obj_globals{cfg.force_undefined.size() + merged_script.extern_undefs.size()};
 	for (::std::size_t oi{}; oi != objects.size(); ++oi)
 	{
 		auto const &o{objects[oi]};
 		if (!o.alive.load(::std::memory_order_relaxed))
 		{
+			lazy_defs += o.lazy_global_defs.size();
 			continue;
 		}
+		live_groups += o.comdat_groups.size();
 		if (oi < gnu_lto_claimed.size() && gnu_lto_claimed[oi])
 		{
 			raw_obj_globals += gnu_lto_syms[oi].size();
@@ -286,7 +312,7 @@ template <elf_machine_target Target>
 
 	// For micro/small/medium links (`<= 2048` `.o` globals & no LTO), probe DSOs via in-place O(1) `SHT_GNU_HASH`
 	// directly inside `mmap`ped `.so` files (zero `dso.exports` allocation, zero scanning of 11,200+ unused system exports!):
-	bool const use_lazy_dso_gnu_hash{raw_obj_globals <= 2048u && bitcodes.empty() && !has_any_gnu_lto};
+	bool const use_lazy_dso_gnu_hash{cfg.lazy_dso && raw_obj_globals <= 2048u && lazy_defs <= 4096u && bitcodes.empty() && !has_any_gnu_lto};
 
 	pool.parallel_for_index(dsos.size(), [&](::std::size_t i, ::std::size_t) noexcept {
 		if (parse_failed.load(::std::memory_order_relaxed))
@@ -321,7 +347,9 @@ template <elf_machine_target Target>
 		}
 	}
 
-	::std::size_t const est_syms{(raw_obj_globals < 64u ? 64u : raw_obj_globals) + 32u};
+	::std::size_t const lazy_reserve{!cfg.archive_prealloc ? 0u :
+		(lazy_obj_bytes > 8u * 1024u * 1024u ? lazy_defs : lazy_defs / 8u)};
+	::std::size_t const est_syms{::std::max<::std::size_t>(raw_obj_globals, 64u) + lazy_reserve + 32u};
 	elf_symtab_t symtab{est_syms};
 
 	auto get_global_slot = [&](local_or_global_sym_ref const &ls) noexcept -> elf_sym_slot_t * {
@@ -342,21 +370,19 @@ template <elf_machine_target Target>
 		return found;
 	};
 
-	// Lock-free COMDAT deduplication table (`signature -> winning (priority_order << 32) | file_id`)
+	// Lock-free COMDAT deduplication table (`signature -> winning (priority_order << 32) | group index`)
 	struct comdat_winner_payload
 	{
 		::std::atomic<::std::uint64_t> winner{~::std::uint64_t{0}};
 	};
 	::fast_ld::core::concurrent_symbol_table<comdat_winner_payload> comdat_tab{
-		objects.size() * 16u + 64u};
+		live_groups + lazy_reserve / 4u + 64u};
 
 	auto activate_object_comdats = [&](elf_object_file &obj) noexcept {
 		for (::std::size_t gi{}; gi != obj.comdat_groups.size(); ++gi)
 		{
 			auto const &grp{obj.comdat_groups[gi]};
-			::std::uint64_t const my_key{(static_cast<::std::uint64_t>(obj.priority_order) << 32u) |
-										 (static_cast<::std::uint64_t>(obj.file_id) << 8u) |
-										 (gi & 0xFFu)};
+			::std::uint64_t const my_key{(static_cast<::std::uint64_t>(obj.priority_order) << 32u) | gi};
 			auto *cslot{comdat_tab.get_or_insert_prehashed(grp.signature, grp.hash, grp.prefix8, [](auto &) noexcept {})};
 			::std::uint64_t cur{cslot->payload.winner.load(::std::memory_order_relaxed)};
 			while (my_key < cur)
@@ -374,9 +400,7 @@ template <elf_machine_target Target>
 		for (::std::size_t gi{}; gi != obj.comdat_groups.size(); ++gi)
 		{
 			auto const &grp{obj.comdat_groups[gi]};
-			::std::uint64_t const my_key{(static_cast<::std::uint64_t>(obj.priority_order) << 32u) |
-										 (static_cast<::std::uint64_t>(obj.file_id) << 8u) |
-										 (gi & 0xFFu)};
+			::std::uint64_t const my_key{(static_cast<::std::uint64_t>(obj.priority_order) << 32u) | gi};
 			auto *cslot{comdat_tab.find_prehashed(grp.signature, grp.hash, grp.prefix8)};
 			if (cslot != nullptr && cslot->payload.winner.load(::std::memory_order_relaxed) != my_key)
 			{
@@ -764,7 +788,7 @@ template <elf_machine_target Target>
 					if (!objects[idx].full_parsed)
 					{
 						link_diagnostic ldiag{};
-						if (!parse_elf_object_file<Target>(objects[idx], arena, ldiag))
+						if (!parse_elf_object_file<Target>(objects[idx], arena, ldiag, skip_debug))
 						{
 							if (!wave_parse_failed.exchange(true, ::std::memory_order_acq_rel))
 							{
@@ -1196,7 +1220,7 @@ template <elf_machine_target Target>
 			nobj.raw_size = lto_objs[li].size;
 			nobj.alive.store(true, ::std::memory_order_relaxed);
 			link_diagnostic ldiag{};
-			if (!parse_elf_object_file<Target>(nobj, arena, ldiag))
+			if (!parse_elf_object_file<Target>(nobj, arena, ldiag, skip_debug))
 			{
 				if (!lto_parse_failed.exchange(true, ::std::memory_order_acq_rel))
 				{
@@ -1264,7 +1288,7 @@ template <elf_machine_target Target>
 			}
 			if (pull)
 			{
-				if (!obj.full_parsed && !parse_elf_object_file<Target>(obj, arena, diag))
+				if (!obj.full_parsed && !parse_elf_object_file<Target>(obj, arena, diag, skip_debug))
 				{
 					return false;
 				}
@@ -2023,7 +2047,7 @@ template <elf_machine_target Target>
 
 				// Report undefined non-weak symbols (except well-known linker-synthesized symbols resolved in Phase 4!)
 				if (pl.origin == sym_origin_tier::undefined && ls.st_bind != STB_WEAK_V &&
-					cfg.output_kind != elf_output_kind::shared_lib)
+					(!cfg.allow_undefined && (cfg.no_undefined || cfg.output_kind != elf_output_kind::shared_lib)))
 				{
 					::std::string_view const nm{slot->name()};
 					bool const is_linker_magic{
@@ -2196,7 +2220,7 @@ template <elf_machine_target Target>
 
 	// 4.2 Collect GOT / PLT / COPY / DYNSYM / COMMON symbols via parallel 16-wide SIMD occupied-slot gather!
 	::fast_ld::core::fld_vec<elf_sym_slot_t *> all_occupied_syms{};
-	symtab.collect_occupied_parallel(pool, all_occupied_syms);
+	collect_ordered_symbols(pool, symtab, all_occupied_syms);
 
 	// Local `(file_id, sym_idx, addend, is_tls_ie) -> got_idx` `O(1)` open-addressed GOT slots map:
 	struct local_got_entry
@@ -4503,12 +4527,16 @@ template <elf_machine_target Target>
 		::std::uint64_t const stream_end{non_alloc_zone_end_off & ~(stream_align - 1ULL)};
 
 		::std::uint64_t stream_threshold_bytes{24ULL * 1024ULL * 1024ULL * 1024ULL}; // 24 GiB default out-of-core sliding window cutoff
-		if (total_file_bytes >= 2ULL * 1024ULL * 1024ULL)
+		if (cfg.stream_threshold_bytes)
+		{
+			stream_threshold_bytes = cfg.stream_threshold_bytes;
+		}
+		else if (total_file_bytes >= 2ULL * 1024ULL * 1024ULL)
 		{
 			if (char const *env_mb{::std::getenv("FAST_LD_STREAM_THRESHOLD_MB")}; env_mb != nullptr && *env_mb != '\0')
 			{
 				::std::uint64_t mb{};
-				if (::fast_ld::core::scan_dec_u64_fast(::std::string_view{env_mb, ::fast_io::cstr_len(env_mb)}, mb) && mb >= 2ULL)
+				if (::fast_ld::core::scan_dec_u64_fast(::std::string_view{env_mb, ::fast_io::cstr_len(env_mb)}, mb) && mb >= 2ULL && mb < (1ULL << 44u))
 				{
 					stream_threshold_bytes = mb * 1024ULL * 1024ULL;
 				}
@@ -4519,6 +4547,7 @@ template <elf_machine_target Target>
 
 #if !defined(_WIN32)
 		bool const use_out_of_core_stream{
+			cfg.stream_output && cfg.fused_output && cfg.debug_compression == 0u &&
 			!::fast_ld::core::is_null_sink_path(cfg.output_path) &&
 			total_file_bytes >= stream_threshold_bytes &&
 			stream_end > stream_beg &&
@@ -4528,7 +4557,7 @@ template <elf_machine_target Target>
 		// (using 1 contiguous `MAP_SHARED + MADV_HUGEPAGE` region for `< 24 GiB` and `4 GiB` sliding windows for `>= 24 GiB`!):
 		bool const use_fused_large_nonalloc{
 			use_out_of_core_stream ||
-			(total_file_bytes >= (128ULL * 1024ULL * 1024ULL) &&
+			(cfg.fused_output && cfg.debug_compression == 0u && total_file_bytes >= (128ULL * 1024ULL * 1024ULL) &&
 			 stream_end > stream_beg &&
 			 (stream_end - stream_beg) >= (32ULL * 1024ULL * 1024ULL) &&
 			 total_file_bytes > stream_end)};
@@ -4548,9 +4577,13 @@ template <elf_machine_target Target>
 		else
 #endif
 		{
-			mem_out.emplace(cfg.output_path, static_cast<::std::size_t>(total_file_bytes), true);
+			mem_out.emplace(cfg.output_path, static_cast<::std::size_t>(total_file_bytes), true, cfg.reuse_output && !cfg.debug_compression);
 			base = mem_out->data();
 			__builtin_memset(base, 0, static_cast<::std::size_t>(hdrs_end_off));
+			if (mem_out->reused_existing())
+			{
+				clear_elf_padding(base, shdrs, hdrs_end_off, shdr_table_off);
+			}
 		}
 
 		// 5.1 Write `ElfEhdr` & `ElfPhdr` table
@@ -4748,6 +4781,7 @@ template <elf_machine_target Target>
 
 		// 5.2 Flatten ALL live input sections across all user output sections so all 16 threads
 		//     scatter-copy & patch `.text` / `.rodata` / `.data` / `.gcc_except_table` at 100% concurrency!
+		bool const clear_gaps{mem_out && mem_out->reused_existing()};
 		::std::size_t total_write_isecs{};
 		for (auto const &osec : out_secs)
 		{
@@ -4784,9 +4818,19 @@ template <elf_machine_target Target>
 			{
 				continue;
 			}
+			::std::uint64_t cursor{};
 			for (elf_input_section const *isec : osec.input_secs)
 			{
+				if (clear_gaps && isec->out_sec_offset > cursor)
+				{
+					__builtin_memset(base + osec.file_offset + cursor, 0, isec->out_sec_offset - cursor);
+				}
+				cursor = isec->out_sec_offset + isec->sh_size;
 				flat_write_isecs.push_back(isec);
+			}
+			if (clear_gaps && cursor < osec.size)
+			{
+				__builtin_memset(base + osec.file_offset + cursor, 0, osec.size - cursor);
 			}
 		}
 
@@ -4930,7 +4974,7 @@ template <elf_machine_target Target>
 						{
 							apply_reloc_at_loc(isec, obj, nr, sec_dst + nr.r_offset, sec_dst);
 						}
-					});
+					}, cfg.simd_relocs);
 			}
 			else if constexpr (Target == elf_machine_target::arm64)
 			{
@@ -4948,7 +4992,7 @@ template <elf_machine_target Target>
 						{
 							apply_reloc_at_loc(isec, obj, nr, sec_dst + nr.r_offset, sec_dst);
 						}
-					});
+					}, cfg.simd_relocs);
 			}
 			else
 			{
@@ -5240,7 +5284,7 @@ template <elf_machine_target Target>
 												int_cnt,
 												obj.x86_64_reloc_lut.data(),
 												obj.x86_64_reloc_lut.size(),
-												apply_window_reloc);
+												apply_window_reloc, cfg.simd_relocs);
 										}
 										else
 										{
@@ -5253,7 +5297,7 @@ template <elf_machine_target Target>
 												int_cnt,
 												obj.arm64_reloc_lut.data(),
 												obj.arm64_reloc_lut.size(),
-												apply_window_reloc);
+												apply_window_reloc, cfg.simd_relocs);
 										}
 										rit = int_end;
 									}
@@ -5971,7 +6015,12 @@ template <elf_machine_target Target>
 			auto const &eh_d{out_secs[idx_eh_frame]};
 			::std::byte *eh_dst{base + eh_d.file_offset};
 			// Zero final 4-byte `.eh_frame` terminator explicitly:
-			if (eh_d.size >= 4u)
+			if (clear_gaps)
+			{
+				// CIEs/FDEs are individually aligned. Reused mappings retain old record padding.
+				__builtin_memset(eh_dst, 0, static_cast<::std::size_t>(eh_d.size));
+			}
+			else if (eh_d.size >= 4u)
 			{
 				__builtin_memset(eh_dst + eh_d.size - 4u, 0, 4u);
 			}
@@ -6231,6 +6280,13 @@ template <elf_machine_target Target>
 		__builtin_memcpy(tail_ptr_at(shstrtab_off), shstrtab.bytes(), shstrtab.size());
 		__builtin_memcpy(tail_ptr_at(shdr_table_off), shdrs.data(), static_cast<::std::size_t>(total_shdrs) * sizeof(Shdr));
 
+		auto final_size{static_cast<::std::size_t>(total_file_bytes)};
+		if (cfg.debug_compression && !compress_debug_sections<Is64, IsBE>(
+				pool, cfg.debug_compression, cfg.compression_level, base, shdrs, shstrtab.bytes(), final_size, diag))
+		{
+			return false;
+		}
+
 		// 5.6 Parallel AVX2/AVX-512 BLAKE3 / SHA-256 / SHA-1 `--build-id` computation!
 		if (idx_build_id != 0xFFFFFFFFu && build_id_len != 0u)
 		{
@@ -6261,7 +6317,7 @@ template <elf_machine_target Target>
 #endif
 				{
 					::fast_ld::core::compute_build_id_parallel(
-						pool, base, static_cast<::std::size_t>(total_file_bytes), cfg.build_id, digest_dst);
+						pool, base, final_size, cfg.build_id, digest_dst);
 				}
 			}
 		}
@@ -6289,7 +6345,7 @@ template <elf_machine_target Target>
 		else
 #endif
 		{
-			mem_out->commit(true);
+			mem_out->commit(true, final_size);
 		}
 		if (cfg.print_perf)
 		{
@@ -6297,8 +6353,9 @@ template <elf_machine_target Target>
 			auto us_of = [](::std::uint64_t a, ::std::uint64_t b) noexcept -> ::std::uint64_t {
 				return b > a ? ((b - a) / 1000ULL) : 0ULL;
 			};
-			::fast_io::io::println(
-				"fast_ld --perf (wall-clock us):\n"
+			::fast_io::io::println(::fast_io::out(),
+				"fast_ld --perf (wall-clock us):\n  worker threads       : ", pool.thread_count(), "\n",
+				"  fused / streaming    : ", use_fused_large_nonalloc, " / ", use_out_of_core_stream, "\n",
 				"  open_and_mmap_inputs : ",
 				us_of(cfg.perf_start_ns, cfg.perf_open_done_ns), " us\n"
 																 "  parse_and_resolve    : ",

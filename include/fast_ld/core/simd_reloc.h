@@ -189,7 +189,7 @@ inline void apply_elf_x86_64_relocs_dwl_simd(
 	::std::size_t nrels,
 	elf_x86_64_sym_lut_entry const *lut,
 	::std::size_t lut_size,
-	FallbackFn &&fallback_fn) noexcept
+	FallbackFn &&fallback_fn, bool enable_simd = true) noexcept
 {
 	auto *u{reinterpret_cast<::std::uint8_t *>(sec_dst)};
 	::std::size_t i{};
@@ -289,6 +289,15 @@ inline void apply_elf_x86_64_relocs_dwl_simd(
 		}
 		fallback_fn(nr);
 	};
+
+	if (!enable_simd)
+	{
+		for (; i != nrels; ++i)
+		{
+			apply_one_scalar(rels[i]);
+		}
+		return;
+	}
 
 #if (defined(__GNUC__) || defined(__clang__)) && (FAST_LD_SIMD_WIDTH_BITS >= 512)
 	// 512-bit AVX-512F / AVX10.1-512: 8 relocations per ZMM vector + single-instruction `vpmovqd` narrowing!
@@ -656,7 +665,7 @@ inline void apply_elf_arm64_relocs_dwl_simd(
 	::std::size_t nrels,
 	elf_arm64_sym_lut_entry const *lut,
 	::std::size_t lut_size,
-	FallbackFn &&fallback_fn) noexcept
+	FallbackFn &&fallback_fn, bool enable_simd = true) noexcept
 {
 	auto *u{reinterpret_cast<::std::uint8_t *>(sec_dst)};
 	::std::size_t i{};
@@ -753,6 +762,15 @@ inline void apply_elf_arm64_relocs_dwl_simd(
 		}
 		fallback_fn(nr);
 	};
+
+	if (!enable_simd)
+	{
+		for (; i != nrels; ++i)
+		{
+			apply_one_scalar(rels[i]);
+		}
+		return;
+	}
 
 #if (defined(__GNUC__) || defined(__clang__)) && (FAST_LD_SIMD_WIDTH_BITS >= 128)
 	// 2-wide / 4-wide SIMD batch for `R_AARCH64_ABS64 (257)` & `R_AARCH64_CALL26/JUMP26 (282/283)` across NEON/SSE2/AVX2/AVX-512!

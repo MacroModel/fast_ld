@@ -86,8 +86,31 @@ $$T_{\text{fast\_ld}}(S) = S_{\text{in,read}} + S_{\text{out,write}} \quad (\tex
 ### 2.3 $O(1)$-Memory Out-of-Core Sliding-Window Streaming (`80+ GiB` in `< 5 GiB` RAM)
 For ultra-large debug binaries (`80.01 GiB` LLVM DWARF64), `out_of_core_stream_file` keeps only the compact `SHF_ALLOC` runtime image (`head_buf`) and `.symtab`/`.strtab`/`Shdr` (`tail_buf`) in RAM, streaming the `79+ GiB` non-alloc `.debug_*` middle zone through bounded sliding windows while issuing `MADV_DONTNEED` on consumed input object pages. Peak RSS drops from **`62.46 GiB` / `56.73 GiB`** down to **`4.61 GiB`** (`13.55x` reduction).
 
-### 2.4 $O(1)$ CSR + Suffix-Shared `ET_REL` (`ld -r`) Partial Linker
-Where traditional parallel linkers allocate per-section dynamic vectors across `30,000+` `-ffunction-sections` sections (`59.7–83.4 ms`, `104–206 MiB` RSS), `fast_ld` groups sections via a flat open-addressing `rapidhash` table, stores section members in a single allocation-free **Compressed Sparse Row (CSR)** array, suffix-shares `".rela.text.foo"` with `".text.foo"` (`offset + 5`) inside `.shstrtab`, scatters `Elf64_Rela` directly into the output region across 32 threads, and supports full **`SHN_XINDEX` + `SHT_SYMTAB_SHNDX` (`>= 65,280` sections)** in **`12.66 ms` (`41.1 MiB`)**.
+### 2.4 ELF partial linking and reproducible output
+
+`fld -r` keeps the surviving ELF section groups, including their signature symbols and relocation sections. Grouped sections stay distinct even if they share a name. Ordinary sections use a flat member array. A later link can still discard duplicate COMDAT groups.
+
+The symbol table reserves space for lazy archive definitions. If later extraction exceeds the estimate, the table adds storage without moving published slots. Before assigning output indices, the linker orders global symbols by a cached hash and breaks ties by name. Reused ELF output mappings have their alignment gaps cleared. Reproducibility checks use `--build-id=fast` and compare entire files across worker counts.
+
+### 2.5 ELF runtime controls
+
+These optimizations are enabled by default on eligible inputs. Each accepts its positive form and its `--no-` form. For example, use `--no-simd-relocs` to test scalar relocation handling. Pass the flags through a compiler driver with `-Wl,`, as in `clang++ -Wl,--thread-count=8,--no-reuse-output ...`.
+
+| Option | Effect |
+|---|---|
+| `--archive-prealloc` | Reserve symbol and COMDAT slots based on archive definitions. Growth remains available with this disabled. |
+| `--lazy-dso` | Probe GNU hash tables directly for small links without LTO when supported by the input DSO. |
+| `--simd-relocs` | Use vector relocation batches on x86-64 and AArch64. The scalar path keeps the symbol lookup table. |
+| `--early-strip` | Skip parsing debug payloads and normalizing their relocations when `-S` or `-s` already discards them. |
+| `--reuse-output` | Permit in-place updates of eligible existing files. Use `--no-reuse-output` for a separate output file followed by replacement. |
+| `--fused-output` | Combine copying, relocation and hashing for large non-allocated sections. Disabling this also disables sliding-window output. |
+| `--stream-output` | Allow sliding-window output for eligible files on POSIX. The default threshold is 24 GiB. `--stream-threshold-mb=N` overrides `FAST_LD_STREAM_THRESHOLD_MB` in MiB, with a minimum of 2. |
+
+Use `--thread-count=N` or `--no-threads` to override automatic worker selection. Native links dominated by at least 2 GiB of lazy archive members default to at most 16 workers. `--perf` reports worker count, output mode and phase times for final ELF links.
+
+* `--no-undefined` and `-z defs` reject unresolved strong references from live input relocations when building a shared library. `-z undefs` relaxes the check. Unknown ELF flags and unsupported output options produce diagnostics.
+* `--compress-debug-sections=none` is the default. `zlib` and `zstd` use level 1 by default. Optional levels use `zlib:0` through `zlib:9` or `zstd:1` through `zstd:22`. These modes need the corresponding runtime library. Sections that would grow stay uncompressed. Compression runs after relocations and before hashing, uses scratch space per active section, and disables streaming, fused output and in-place reuse.
+* To run the [ELF regression tests](tests/elf_regression.py) on x86-64 Linux, run `python3 /path/to/fast_ld/tests/elf_regression.py /path/to/fld` from a writable scratch directory. The tests use Clang, LLD, GNU binutils, llvm-dwarfdump, zlib and zstd.
 
 ---
 
@@ -152,6 +175,8 @@ Measured natively on `SSE2`, `SSE4.2`, and `AVX2+BMI2`, and under **Intel SDE 10
 ---
 
 ## 6. Paper-Grade Idle-Machine Evaluation (`fast_ld` vs Upstream Competitor Linkers)
+
+> These tables describe historical runs. The ELF implementation and its default policies have since changed. For new comparisons, report fresh and repeated output paths separately, check the resulting executable and compare debug section sizes. Linkers can spend different amounts of time merging debug strings.
 
 **Experimental Methodology**:
 - **Hardware & OS**: 32-logical-core x86-64 workstation on dedicated idle machine (`0` competing user workloads), NVMe storage (no `tmpfs` / RAM disk), isolated inside a strict **`64 GiB` systemd memory cgroup** (`wrosvendor.slice`, `MemoryMax = 68,719,476,736`).

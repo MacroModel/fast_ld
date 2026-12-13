@@ -10,6 +10,7 @@
 #include "../core/hash_buildid.h"
 #include "../core/output_engine.h"
 #include "elf_objects.h"
+#include "elf_compression.h"
 
 namespace fast_ld::elf
 {
@@ -413,6 +414,48 @@ inline void build_gnu_build_id_note_template(
 	out_digest_offset_in_note = 16u;
 }
 
+// Reusing a file mapping preserves previous bytes in alignment gaps. Only
+// clear the holes so large contiguous sections need no second memory pass.
+template <typename Headers>
+inline void clear_elf_padding(::std::byte *base, Headers const &headers,
+							  ::std::uint64_t cursor, ::std::uint64_t table_off)
+{
+	for (::std::size_t i{1u}; i < headers.size(); ++i)
+	{
+		auto const &sh{headers[i]};
+		if (sh.sh_type == SHT_NOBITS_V || !sh.sh_size)
+		{
+			continue;
+		}
+		::std::uint64_t const off{sh.sh_offset};
+		if (off > cursor)
+		{
+			__builtin_memset(base + cursor, 0, off - cursor);
+		}
+		cursor = ::std::max(cursor, off + sh.sh_size);
+	}
+	if (cursor < table_off)
+	{
+		__builtin_memset(base + cursor, 0, table_off - cursor);
+	}
+}
+
+// Concurrent insertion order is scheduling-dependent, including across overflow pages.
+// Compare a cached hash first so only hash collisions need string comparisons.
+inline void collect_ordered_symbols(::fast_ld::core::linker_thread_pool &pool,
+									elf_symtab_t &symtab,
+									::fast_ld::core::fld_vec<elf_sym_slot_t *> &slots)
+{
+	symtab.collect_occupied_parallel(pool, slots);
+	if (slots.size() > 1u)
+	{
+		::fast_io::operations::parallel_qsort(pool, slots.begin(), slots.end(),
+			[](elf_sym_slot_t const *a, elf_sym_slot_t const *b) noexcept {
+				return a->order_hash != b->order_hash ? a->order_hash < b->order_hash : a->name() < b->name();
+			});
+	}
+}
+
 /// @brief Dedicated `ET_REL` (`-r` / `--relocatable`) partial linker merging all active `.o` sections, symbols, and relocations!
 template <elf_machine_target Target>
 [[nodiscard]] inline bool emit_relocatable_elf(
@@ -454,7 +497,7 @@ template <elf_machine_target Target>
 	constexpr ::std::uint32_t shn_loreserve_v{0xFF00u};
 	constexpr ::std::uint16_t shn_xindex_v{0xFFFFu};
 	constexpr ::std::uint32_t sht_symtab_shndx_v{18u};
-	constexpr ::std::uint64_t merge_flag_mask{SHF_ALLOC_V | SHF_WRITE_V | SHF_EXECINSTR_V | SHF_TLS_V};
+	constexpr ::std::uint64_t merge_flag_mask{SHF_ALLOC_V | SHF_WRITE_V | SHF_EXECINSTR_V | SHF_TLS_V | SHF_GROUP_V};
 
 	::std::size_t total_isecs{};
 	::std::size_t total_input_syms{};
@@ -497,12 +540,15 @@ template <elf_machine_target Target>
 		for (::std::size_t si{1u}; si < obj.sections.size(); ++si)
 		{
 			elf_input_section &isec{obj.sections[si]};
-			if (!isec.alive.load(::std::memory_order_relaxed) || isec.sh_type == SHT_GROUP_V)
+			if (!isec.alive.load(::std::memory_order_relaxed) || isec.sh_type == SHT_GROUP_V ||
+				(cfg.strip_debug && (isec.sh_flags & SHF_ALLOC_V) == 0u && isec.name.starts_with(".debug")))
 			{
 				continue;
 			}
 			::std::uint64_t const f_key{isec.sh_flags & merge_flag_mask};
-			::std::uint64_t const seed{(static_cast<::std::uint64_t>(isec.sh_type) << 32u) ^ f_key ^ 0x9E3779B97F4A7C15ULL};
+			// A grouped section belongs to exactly one group, even when names match.
+			bool const grouped{(isec.sh_flags & SHF_GROUP_V) != 0u};
+			::std::uint64_t const seed{(grouped ? placed_isecs : 0u) ^ (static_cast<::std::uint64_t>(isec.sh_type) << 32u) ^ f_key ^ 0x9E3779B97F4A7C15ULL};
 			::std::uint64_t h{::fast_ld::core::symbol_hash64(isec.name, seed)};
 			if (h == 0u)
 			{
@@ -521,13 +567,13 @@ template <elf_machine_target Target>
 					rel_out_sec nsec{};
 					nsec.name = isec.name;
 					nsec.sh_type = isec.sh_type;
-					nsec.sh_flags = isec.sh_flags & ~SHF_GROUP_V;
+					nsec.sh_flags = isec.sh_flags;
 					nsec.sh_addralign = isec.sh_addralign;
 					nsec.sh_entsize = isec.sh_entsize;
 					out_secs.push_back(nsec);
 					break;
 				}
-				if (sl.hash == h)
+				if (!grouped && sl.hash == h)
 				{
 					rel_out_sec const &cand{out_secs[sl.osec_idx]};
 					if (cand.sh_type == isec.sh_type &&
@@ -558,7 +604,53 @@ template <elf_machine_target Target>
 	// Build single flat CSR `flat_members` array (zero per-section `fld_vec` heap allocations!)
 	::fast_ld::core::fld_vec<elf_input_section *> flat_members(placed_isecs);
 	::std::uint32_t csr_off{};
+	// SHT_GROUP headers must precede their members. Rebuild relocation membership
+	// from each retained target, since input REL/RELA sections were normalized.
+	struct rel_group
+	{
+		elf_input_section const *source{};
+		::std::uint32_t shndx{};
+		::std::uint32_t count{};
+	};
+	::fast_ld::core::fld_vec<rel_group> groups{};
 	::std::uint32_t cur_shndx{1u};
+	auto visit_group = [&](elf_input_section const &group, auto visit) {
+		auto const &obj{objects[group.file_id]};
+		for (::std::size_t w{1u}; w < group.sh_size / 4u; ++w)
+		{
+			auto const idx{::fast_ld::core::read_target<::std::uint32_t, IsBE>(group.data + w * 4u)};
+			if (idx < obj.sections.size() && obj.sections[idx].out_sec_idx != 0xFFFFFFFFu)
+			{
+				visit(out_secs[obj.sections[idx].out_sec_idx]);
+			}
+		}
+	};
+	for (auto const &obj : objects)
+	{
+		if (!obj.alive.load(::std::memory_order_relaxed))
+		{
+			continue;
+		}
+		for (auto const &sec : obj.sections)
+		{
+			if (sec.sh_type != SHT_GROUP_V || sec.data == nullptr || sec.sh_size < 8u)
+			{
+				continue;
+			}
+			::std::uint32_t count{};
+			visit_group(sec, [&](rel_out_sec const &os) { count += os.rela_count ? 2u : 1u; });
+			if (count != 0u)
+			{
+				if (sec.sh_info == 0u || sec.sh_info >= obj.symbols.size())
+				{
+					diag.code = errc::invalid_argument;
+					diag.message = ::fast_io::concat_fast_io("fast_ld: invalid group signature in ", obj.display_path);
+					return false;
+				}
+				groups.push_back(rel_group{__builtin_addressof(sec), cur_shndx++, count});
+			}
+		}
+	}
 	for (auto &osec : out_secs)
 	{
 		osec.out_shndx = cur_shndx++;
@@ -689,14 +781,28 @@ template <elf_machine_target Target>
 		}
 	}
 
-	::std::uint32_t const first_global{static_cast<::std::uint32_t>(syms.size())};
-	symtab.for_each_occupied([&](elf_sym_slot_t &slot) {
-		elf_symbol_payload &pl{slot.payload};
-		if ((pl.flags.load(::std::memory_order_relaxed) & SYM_FLAG_REFERENCED) == 0u &&
-			pl.origin == sym_origin_tier::undefined)
+	// Local signature symbols may refer to the input group itself.
+	for (auto const &g : groups)
+	{
+		auto const &sec{*g.source};
+		auto const &obj{objects[sec.file_id]};
+		auto const &ls{obj.symbols[sec.sh_info]};
+		auto &mapped{flat_sym_remap[sym_remap_base[sec.file_id] + sec.sh_info]};
+		if (mapped == 0u && ls.st_bind == STB_LOCAL_V)
 		{
-			return;
+			Sym sig{};
+			sig.st_name = strtab.add(obj.sym_name(ls));
+			sig.st_info = ls.st_type;
+			mapped = push_sym(sig, g.shndx, true);
 		}
+	}
+	::std::uint32_t const first_global{static_cast<::std::uint32_t>(syms.size())};
+	::fast_ld::core::fld_vec<elf_sym_slot_t *> ordered{};
+	collect_ordered_symbols(pool, symtab, ordered);
+	for (auto *ptr : ordered)
+	{
+		auto &slot{*ptr};
+		elf_symbol_payload &pl{slot.payload};
 		Sym gs{};
 		gs.st_name = strtab.add(slot.name());
 		gs.st_info = static_cast<::std::uint8_t>((pl.st_bind << 4u) | pl.st_type);
@@ -728,7 +834,7 @@ template <elf_machine_target Target>
 			}
 		}
 		pl.dynsym_idx = push_sym(gs, target_shndx, is_real_sec);
-	});
+	}
 
 	for (::std::size_t fi{}; fi != objects.size(); ++fi)
 	{
@@ -775,6 +881,20 @@ template <elf_machine_target Target>
 	shstrtab.reserve(out_secs.size() * 24u + 128u);
 	::fast_ld::core::fld_vec<Shdr> shdrs(total_shdrs);
 	::std::uint64_t file_off{sizeof(Ehdr)};
+	for (auto const &g : groups)
+	{
+		auto const &src{*g.source};
+		auto &sh{shdrs[g.shndx]};
+		sh.sh_name = shstrtab.add(src.name);
+		sh.sh_type = SHT_GROUP_V;
+		sh.sh_addralign = 4u;
+		sh.sh_entsize = 4u;
+		sh.sh_info = flat_sym_remap[sym_remap_base[src.file_id] + src.sh_info];
+		sh.sh_link = symtab_shndx;
+		sh.sh_offset = static_cast<uint_word>(file_off);
+		sh.sh_size = static_cast<uint_word>((g.count + 1u) * 4u);
+		file_off += (g.count + 1u) * 4u;
+	}
 
 	// Suffix-share `".rela" + osec.name` with `osec.name` (`r_name_off + 5u`) — zero temporary strings and ~50% smaller `.shstrtab`!
 	for (auto &osec : out_secs)
@@ -816,7 +936,7 @@ template <elf_machine_target Target>
 		}
 		Shdr &rsh{shdrs[osec.rela_shndx]};
 		rsh.sh_type = SHT_RELA_V;
-		rsh.sh_flags = SHF_INFO_LINK_V;
+		rsh.sh_flags = SHF_INFO_LINK_V | (osec.sh_flags & SHF_GROUP_V);
 		rsh.sh_link = symtab_shndx;
 		rsh.sh_info = osec.out_shndx;
 		rsh.sh_addralign = Is64 ? 8u : 4u;
@@ -904,8 +1024,12 @@ template <elf_machine_target Target>
 	try
 #endif
 	{
-		::fast_ld::core::transactional_output_file out{cfg.output_path, static_cast<::std::size_t>(file_off), false};
+		::fast_ld::core::transactional_output_file out{cfg.output_path, static_cast<::std::size_t>(file_off), false, cfg.reuse_output && !cfg.debug_compression};
 		::std::byte *base{out.data()};
+		if (out.reused_existing())
+		{
+			clear_elf_padding(base, shdrs, sizeof(Ehdr), shdr_off);
+		}
 		__builtin_memset(base, 0, sizeof(Ehdr));
 		auto *eh{reinterpret_cast<Ehdr *>(base)};
 		eh->e_ident[0] = 0x7Fu;
@@ -925,6 +1049,19 @@ template <elf_machine_target Target>
 		eh->e_shentsize = sizeof(Shdr);
 		eh->e_shnum = total_shdrs >= shn_loreserve_v ? static_cast<::std::uint16_t>(0u) : static_cast<::std::uint16_t>(total_shdrs);
 		eh->e_shstrndx = shstrtab_shndx >= shn_loreserve_v ? shn_xindex_v : static_cast<::std::uint16_t>(shstrtab_shndx);
+
+		for (auto const &g : groups)
+		{
+			auto *dst{base + static_cast<uint_word>(shdrs[g.shndx].sh_offset)};
+			__builtin_memcpy(dst, g.source->data, 4u);
+			visit_group(*g.source, [&](rel_out_sec const &os) {
+				::fast_ld::core::write_target<::std::uint32_t, IsBE>(dst += 4u, os.out_shndx);
+				if (os.rela_shndx != 0u)
+				{
+					::fast_ld::core::write_target<::std::uint32_t, IsBE>(dst += 4u, os.rela_shndx);
+				}
+			});
+		}
 
 		pool.parallel_for_index(out_secs.size(), [&](::std::size_t i, ::std::size_t) noexcept {
 			auto const &osec{out_secs[i]};
@@ -1008,7 +1145,13 @@ template <elf_machine_target Target>
 		__builtin_memcpy(base + strtab_off, strtab.bytes(), strtab.size());
 		__builtin_memcpy(base + shstrtab_off, shstrtab.bytes(), shstrtab.size());
 		__builtin_memcpy(base + shdr_off, shdrs.data(), static_cast<::std::size_t>(total_shdrs) * sizeof(Shdr));
-		out.commit(false);
+		auto final_size{static_cast<::std::size_t>(file_off)};
+		if (cfg.debug_compression && !compress_debug_sections<Is64, IsBE>(
+				pool, cfg.debug_compression, cfg.compression_level, base, shdrs, shstrtab.bytes(), final_size, diag))
+		{
+			return false;
+		}
+		out.commit(false, final_size);
 		::fast_ld::core::maybe_cli_fast_exit_ok();
 		return true;
 	}

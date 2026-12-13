@@ -47,6 +47,7 @@ public:
 		::std::uint64_t prefix8{};
 		char const *name_ptr{};
 		::std::uint32_t name_len{};
+		::std::uint32_t order_hash{};
 		Payload payload{};
 
 		[[nodiscard]] inline ::std::string_view name() const noexcept
@@ -67,6 +68,30 @@ private:
 	::std::size_t capacity_{};
 	::std::size_t group_mask_{};
 
+	// A linker stores raw pointers to published slots. Never move them on growth.
+	// Slots never become empty, so every future lookup takes the same spill path.
+	::std::atomic<concurrent_symbol_table *> overflow_{};
+
+	concurrent_symbol_table *grow() noexcept
+	{
+		auto *next{overflow_.load(::std::memory_order_acquire)};
+		if (next == nullptr)
+		{
+			auto *candidate{new concurrent_symbol_table{capacity_}};
+			if (overflow_.compare_exchange_strong(next, candidate, ::std::memory_order_acq_rel))
+			{
+				return candidate;
+			}
+			delete candidate;
+		}
+		return next;
+	}
+
+	[[nodiscard]] bool probe_limit(::std::size_t step) const noexcept
+	{
+		return step > group_mask_ || step >= 32u;
+	}
+
 	[[nodiscard]] static constexpr ::std::size_t round_up_pow2_min64(::std::size_t n) noexcept
 	{
 		::std::size_t cap{64u};
@@ -85,23 +110,11 @@ private:
 
 	FAST_LD_ALWAYS_INLINE void load_group16(::std::size_t base, ::std::uint8_t (&out)[16]) const noexcept
 	{
-#if defined(__SANITIZE_THREAD__)
+		// Read each published byte atomically even in non-sanitized builds.
 		for (::std::size_t i{}; i != 16u; ++i)
 		{
 			out[i] = ctrl_[base + i].load(::std::memory_order_relaxed);
 		}
-#elif defined(__has_feature)
-#if __has_feature(thread_sanitizer)
-		for (::std::size_t i{}; i != 16u; ++i)
-		{
-			out[i] = ctrl_[base + i].load(::std::memory_order_relaxed);
-		}
-#else
-		__builtin_memcpy(out, reinterpret_cast<void const *>(ctrl_ + base), 16u);
-#endif
-#else
-		__builtin_memcpy(out, reinterpret_cast<void const *>(ctrl_ + base), 16u);
-#endif
 		::std::atomic_thread_fence(::std::memory_order_acquire);
 	}
 
@@ -137,6 +150,7 @@ public:
 
 	void release_memory() noexcept
 	{
+		delete overflow_.exchange(nullptr, ::std::memory_order_relaxed);
 		if (slots_ != nullptr)
 		{
 			if constexpr (!::std::is_trivially_destructible_v<slot_type>)
@@ -216,6 +230,10 @@ public:
 			load_group16(g << 4u, c16);
 			total += static_cast<::std::size_t>(__builtin_popcount(simd::swiss_match_highbit16(c16)));
 		}
+		if (auto *next{overflow_.load(::std::memory_order_acquire)})
+		{
+			total += next->approximate_size();
+		}
 		return total;
 	}
 
@@ -237,20 +255,21 @@ public:
 		{
 			return nullptr;
 		}
+		auto *table{this};
 		::std::uint8_t const h2{make_h2(hash)};
-		::std::size_t group{static_cast<::std::size_t>(hash) & group_mask_};
+		::std::size_t group{static_cast<::std::size_t>(hash) & table->group_mask_};
 		::std::size_t step{1u};
 		for (;;)
 		{
 			::std::size_t const base{group << 4u};
 			alignas(16)::std::uint8_t c16[16];
-			load_group16(base, c16);
+			table->load_group16(base, c16);
 
 			::std::uint32_t match{simd::swiss_match_group16(c16, h2)};
 			while (match != 0u)
 			{
 				unsigned const bit{static_cast<unsigned>(__builtin_ctz(match))};
-				slot_type &s{slots_[base + bit]};
+				slot_type &s{table->slots_[base + bit]};
 				if (slot_matches(s, sv, pfx8))
 				{
 					return __builtin_addressof(s);
@@ -263,7 +282,18 @@ public:
 			{
 				return nullptr;
 			}
-			group = (group + step) & group_mask_;
+			if (table->probe_limit(step)) [[unlikely]]
+			{
+				table = table->overflow_.load(::std::memory_order_acquire);
+				if (table == nullptr)
+				{
+					return nullptr;
+				}
+				group = static_cast<::std::size_t>(hash) & table->group_mask_;
+				step = 1u;
+				continue;
+			}
+			group = (group + step) & table->group_mask_;
 			++step;
 		}
 	}
@@ -286,8 +316,9 @@ public:
 	[[nodiscard]] FAST_LD_ALWAYS_INLINE slot_type *
 	get_or_insert_prehashed(::std::string_view sv, ::std::uint64_t hash, ::std::uint64_t pfx8, InitFn &&init_fn) noexcept
 	{
+		auto *table{this};
 		::std::uint8_t const h2{make_h2(hash)};
-		::std::size_t group{static_cast<::std::size_t>(hash) & group_mask_};
+		::std::size_t group{static_cast<::std::size_t>(hash) & table->group_mask_};
 		::std::size_t step{1u};
 
 		for (;;)
@@ -296,13 +327,13 @@ public:
 			for (;;)
 			{
 				alignas(16)::std::uint8_t c16[16];
-				load_group16(base, c16);
+				table->load_group16(base, c16);
 
 				::std::uint32_t match{simd::swiss_match_group16(c16, h2)};
 				while (match != 0u)
 				{
 					unsigned const bit{static_cast<unsigned>(__builtin_ctz(match))};
-					slot_type &s{slots_[base + bit]};
+					slot_type &s{table->slots_[base + bit]};
 					if (slot_matches(s, sv, pfx8))
 					{
 						return __builtin_addressof(s);
@@ -327,31 +358,34 @@ public:
 				unsigned const first_empty{static_cast<unsigned>(__builtin_ctz(empty_mask))};
 				::std::size_t const idx{base + first_empty};
 				::std::uint8_t expected{0x00u};
-				if (!ctrl_[idx].compare_exchange_strong(
+				if (!table->ctrl_[idx].compare_exchange_strong(
 						expected, 0x01u, ::std::memory_order_acq_rel, ::std::memory_order_acquire))
 				{
 					details::cpu_relax_spin();
 					continue;
 				}
 
-				slot_type *dst_ptr{slots_ + idx};
+				slot_type *dst_ptr{table->slots_ + idx};
 				::new (static_cast<void *>(dst_ptr)) slot_type{};
 				slot_type &dst{*dst_ptr};
 				dst.prefix8 = pfx8;
+				dst.order_hash = static_cast<::std::uint32_t>(hash);
 				dst.name_ptr = sv.data();
 				dst.name_len = static_cast<::std::uint32_t>(sv.size());
 				init_fn(dst);
-				ctrl_[idx].store(h2, ::std::memory_order_release);
+				table->ctrl_[idx].store(h2, ::std::memory_order_release);
 				return dst_ptr;
 			}
 
-			group = (group + step) & group_mask_;
-			++step;
-			if (step > (group_mask_ + 2u)) [[unlikely]]
+			if (table->probe_limit(step)) [[unlikely]]
 			{
-				// Table capacity exhausted
-				::fast_io::fast_terminate();
+				table = table->grow();
+				group = static_cast<::std::size_t>(hash) & table->group_mask_;
+				step = 1u;
+				continue;
 			}
+			group = (group + step) & table->group_mask_;
+			++step;
 		}
 	}
 
@@ -389,6 +423,10 @@ public:
 				}
 			},
 			64u);
+		if (auto *next{overflow_.load(::std::memory_order_acquire)})
+		{
+			next->parallel_for_each_occupied(pool, fn);
+		}
 	}
 
 	template <typename Fn>
@@ -411,6 +449,10 @@ public:
 				fn(slots_[base + bit]);
 				mask &= (mask - 1u);
 			}
+		}
+		if (auto *next{overflow_.load(::std::memory_order_acquire)})
+		{
+			next->for_each_occupied(fn);
 		}
 	}
 
@@ -477,6 +519,10 @@ public:
 				}
 			}
 		});
+		if (auto *next{overflow_.load(::std::memory_order_acquire)})
+		{
+			next->for_each_occupied([&](slot_type &s) { out_vec.push_back(__builtin_addressof(s)); });
+		}
 	}
 };
 

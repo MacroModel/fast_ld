@@ -637,7 +637,7 @@ template <elf_machine_target Target>
 [[nodiscard]] inline bool parse_elf_object_file(
 	elf_object_file &obj,
 	::fast_ld::core::concurrent_bump_arena &arena,
-	link_diagnostic &diag) noexcept
+	link_diagnostic &diag, bool skip_debug = false) noexcept
 {
 	using Traits = elf_arch_traits<Target>;
 	constexpr bool Is64{Traits::is_64};
@@ -748,6 +748,13 @@ template <elf_machine_target Target>
 			isec.name == ".note.GNU-stack" || isec.name.starts_with(".llvm_addrsig"))
 		{
 			isec.alive.store(false, ::std::memory_order_relaxed);
+		}
+
+		// -S/-s can skip decompression and relocation normalization altogether.
+		if (skip_debug && (isec.sh_flags & SHF_ALLOC_V) == 0u && isec.name.starts_with(".debug"))
+		{
+			isec.alive.store(false, ::std::memory_order_relaxed);
+			continue;
 		}
 
 		if (sh.sh_type != SHT_NOBITS_V && sh.sh_type != SHT_NULL_V && sh.sh_size != 0u)
@@ -930,6 +937,10 @@ template <elf_machine_target Target>
 				continue;
 			}
 			elf_input_section &tsec{obj.sections[target_sec]};
+			if (skip_debug && (tsec.sh_flags & SHF_ALLOC_V) == 0u && tsec.name.starts_with(".debug"))
+			{
+				continue;
+			}
 			if (sec.sh_type == SHT_RELA_V)
 			{
 				::std::size_t const cnt{static_cast<::std::size_t>(sec.sh_size / sizeof(Rela))};

@@ -74,9 +74,8 @@ inline void maybe_cli_fast_exit_ok() noexcept
 ///        - `<= 64 MiB`: `prefer_anonymous_writeback = true` + `MADV_HUGEPAGE` + `fallocate` preallocation
 ///          (ZERO `ext4_page_mkwrite` `#PF` page-fault storms during parallel relocation scatter-writes!).
 ///        - `> 64 MiB`: `MAP_SHARED` + `fallocate` + `MADV_HUGEPAGE` / FreeBSD `MAP_ALIGNED_SUPER`!
-///        - Stages into a sibling temp file inside `at(parent_dir)`, sets executable `perms`, and atomically
-///          commits via `fast_io::native_renameat` (preventing `ETXTBSY` on running binaries and torn outputs on error),
-///          with background detached `munmap` (`close_async_unmap`) so page-table teardown costs zero critical-path time!
+///        - Reuse eligible output mappings when enabled. Otherwise stage into a sibling file and rename it.
+///          Close shared writable mappings before returning so the caller can immediately execute the output.
 class transactional_output_file
 {
 	static inline ::std::atomic<::std::uint64_t> temp_seq_{1u};
@@ -117,7 +116,7 @@ public:
 	transactional_output_file(transactional_output_file const &) = delete;
 	transactional_output_file &operator=(transactional_output_file const &) = delete;
 
-	transactional_output_file(::std::string_view output_path, ::std::size_t exact_bytes, bool executable = true)
+	transactional_output_file(::std::string_view output_path, ::std::size_t exact_bytes, bool executable = true, bool reuse = true)
 		: total_size_{exact_bytes},
 		  is_null_sink_{is_null_sink_path(output_path)}
 	{
@@ -150,7 +149,7 @@ public:
 		// Fast incremental-build path (warm-page-cache in-place update): reuse existing owned regular file's warm page-cache
 		// blocks via `MAP_SHARED` in-place (`O_RDWR | O_NOFOLLOW` automatically fails with `ETXTBSY` if running,
 		// `ENOENT` if new, or `ELOOP` if symlink, cleanly falling back to sibling `.tmp` + `renameat`!).
-		if (exact_bytes != 0u)
+		if (reuse && exact_bytes != 0u)
 		{
 #if defined(__cpp_exceptions)
 			try
@@ -231,6 +230,11 @@ public:
 		}
 	}
 
+	[[nodiscard]] bool reused_existing() const noexcept
+	{
+		return reused_existing_;
+	}
+
 	[[nodiscard]] ::std::byte *data() noexcept
 	{
 		return writer_.data();
@@ -256,20 +260,22 @@ public:
 		return {writer_.data(), total_size_};
 	}
 
-	void commit(bool executable = true)
+	void commit(bool executable = true, ::std::size_t final_size = 0u)
 	{
 		if (committed_)
 		{
 			return;
 		}
-		writer_.commit(total_size_);
-		if (cli_fast_exit_enabled() && (!reused_existing_ || total_size_ > anonymous_writeback_cutoff))
-		{
-			writer_.close_for_process_exit();
-		}
-		else if (reused_existing_ || total_size_ > anonymous_writeback_cutoff)
+		writer_.commit(final_size ? final_size : total_size_);
+		// A writable MAP_SHARED mapping may outlive waitpid during thread-group
+		// teardown. Unmap synchronously to prevent ETXTBSY on an immediate exec.
+		if (reused_existing_ || total_size_ > anonymous_writeback_cutoff)
 		{
 			writer_.close();
+		}
+		else if (cli_fast_exit_enabled())
+		{
+			writer_.close_for_process_exit();
 		}
 		else
 		{

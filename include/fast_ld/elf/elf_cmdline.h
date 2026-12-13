@@ -1,11 +1,13 @@
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
 
 #include "../core/hash_buildid.h"
 #include "../core/input_engine.h"
+#include "../core/leb128_zstd_zlib.h"
 #include "../lto/lto_engine.h"
 #include "../version.h"
 #include "elf_types.h"
@@ -93,6 +95,18 @@ struct elf_link_config
 	bool z_nodelete{};
 	bool z_interpose{};
 	bool allow_shlib_undefined{true};
+	bool no_undefined{};
+	bool allow_undefined{};
+	::std::uint32_t debug_compression{};
+	int compression_level{1};
+	::std::uint64_t stream_threshold_bytes{};
+	bool lazy_dso{true};
+	bool archive_prealloc{true};
+	bool early_strip{true};
+	bool simd_relocs{true};
+	bool fused_output{true};
+	bool stream_output{true};
+	bool reuse_output{true};
 	bool allow_multiple_definition{};
 	bool fatal_warnings{};
 	bool print_version_only{};
@@ -141,7 +155,7 @@ namespace cmdline_detail
 	return -1;
 }
 
-inline void parse_build_id_value(::std::string_view val, elf_link_config &cfg)
+[[nodiscard]] inline bool parse_build_id_value(::std::string_view val, elf_link_config &cfg)
 {
 	if (val.empty() || val == "fast" || val == "tree")
 	{
@@ -176,20 +190,26 @@ inline void parse_build_id_value(::std::string_view val, elf_link_config &cfg)
 		cfg.build_id = ::fast_ld::core::build_id_kind::hex_custom;
 		cfg.custom_build_id_bytes.clear();
 		val.remove_prefix(2u);
+		if (val.empty() || val.size() % 2u != 0u)
+		{
+			return false;
+		}
 		for (::std::size_t i{}; i + 1u < val.size(); i += 2u)
 		{
 			int const hi{hex_nibble(val[i])};
 			int const lo{hex_nibble(val[i + 1u])};
-			if (hi >= 0 && lo >= 0)
+			if (hi < 0 || lo < 0)
 			{
-				cfg.custom_build_id_bytes.push_back(static_cast<::std::byte>((hi << 4) | lo));
+				return false;
 			}
+			cfg.custom_build_id_bytes.push_back(static_cast<::std::byte>((hi << 4) | lo));
 		}
 	}
 	else
 	{
-		cfg.build_id = ::fast_ld::core::build_id_kind::fast;
+		return false;
 	}
+	return true;
 }
 
 inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
@@ -258,6 +278,16 @@ inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
 	bool cur_whole_archive{};
 	bool cur_bstatic{};
 	bool cur_start_lib{};
+	struct input_state
+	{
+		bool as_needed, whole_archive, bstatic;
+	};
+	::fast_ld::core::fld_vec<input_state> states{};
+	auto invalid = [&](::std::string_view opt) {
+		diag.code = errc::invalid_argument;
+		diag.message = ::fast_io::concat_fast_io("fast_ld: unsupported or invalid option: ", opt);
+		return false;
+	};
 
 	auto consume_val = [&](::std::size_t &i, ::std::string_view cur, ::std::string_view prefix, ::std::string_view &out) -> bool {
 		if (cur == prefix)
@@ -350,6 +380,10 @@ inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
 				cfg.target = tgt;
 				cfg.osabi = abi;
 			}
+			else
+			{
+				return invalid(args[i]);
+			}
 			continue;
 		}
 		if (arg.starts_with("-m") && arg != "-mllvm" && !arg.starts_with("-mllvm="))
@@ -434,11 +468,19 @@ inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
 		}
 		if (arg == "--start-lib")
 		{
+			if (cur_start_lib)
+			{
+				return invalid(arg);
+			}
 			cur_start_lib = true;
 			continue;
 		}
 		if (arg == "--end-lib")
 		{
+			if (!cur_start_lib)
+			{
+				return invalid(arg);
+			}
 			cur_start_lib = false;
 			continue;
 		}
@@ -448,6 +490,10 @@ inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
 			if (i + 1u < args.size())
 			{
 				cfg.library_paths.push_back(args[++i]);
+			}
+			else
+			{
+				return invalid(arg);
 			}
 			continue;
 		}
@@ -467,6 +513,10 @@ inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
 			if (i + 1u < args.size())
 			{
 				cfg.inputs.push_back(elf_cli_input{args[++i], true, cur_as_needed, cur_whole_archive, cur_bstatic, cur_start_lib});
+			}
+			else
+			{
+				return invalid(arg);
 			}
 			continue;
 		}
@@ -545,6 +595,10 @@ inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
 			{
 				cfg.has_text_segment_override = true;
 			}
+			else
+			{
+				return invalid(arg);
+			}
 			continue;
 		}
 		if (consume_val(i, arg, "--image-base", val))
@@ -552,6 +606,10 @@ inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
 			if (cmdline_detail::parse_u64_arg(val, cfg.image_base_override))
 			{
 				cfg.has_image_base_override = true;
+			}
+			else
+			{
+				return invalid(arg);
 			}
 			continue;
 		}
@@ -562,8 +620,7 @@ inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
 		}
 		if (consume_val(i, arg, "--dynamic-list", val))
 		{
-			cfg.dynamic_lists.push_back(val);
-			continue;
+			return invalid(arg);
 		}
 
 		if (consume_val(i, arg, "-u", val) || consume_val(i, arg, "--undefined", val))
@@ -588,6 +645,10 @@ inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
 			{
 				cfg.defsyms.push_back(elf_defsym_entry{val.substr(0u, eq), val.substr(eq + 1u)});
 			}
+			else
+			{
+				return invalid(arg);
+			}
 			continue;
 		}
 
@@ -603,6 +664,10 @@ inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
 		}
 		if (consume_val(i, arg, "--icf", val))
 		{
+			if (val != "all" && val != "safe" && val != "none")
+			{
+				return invalid(arg);
+			}
 			cfg.icf = (val == "all") ? elf_icf_mode::all : (val == "safe" ? elf_icf_mode::safe : elf_icf_mode::none);
 			continue;
 		}
@@ -663,8 +728,7 @@ inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
 		}
 		if (arg == "--no-allow-shlib-undefined")
 		{
-			cfg.allow_shlib_undefined = false;
-			continue;
+			return invalid(arg);
 		}
 		if (arg == "--allow-multiple-definition" || arg == "-zmuldefs")
 		{
@@ -689,7 +753,10 @@ inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
 		}
 		if (arg.starts_with("--build-id="))
 		{
-			cmdline_detail::parse_build_id_value(arg.substr(11u), cfg);
+			if (!cmdline_detail::parse_build_id_value(arg.substr(11u), cfg))
+			{
+				return invalid(arg);
+			}
 			continue;
 		}
 
@@ -706,6 +773,10 @@ inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
 			else if (val == "both")
 			{
 				cfg.hash_style = elf_hash_style::both;
+			}
+			else
+			{
+				return invalid(arg);
 			}
 			continue;
 		}
@@ -762,15 +833,27 @@ inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
 			}
 			else if (val == "defs" || val == "undefs")
 			{
-				// Handled via symbol check
+				cfg.no_undefined = val == "defs";
+				cfg.allow_undefined = !cfg.no_undefined;
 			}
 			else if (val.starts_with("max-page-size="))
 			{
-				(void)cmdline_detail::parse_u64_arg(val.substr(14u), cfg.max_page_size_override);
+				if (!cmdline_detail::parse_u64_arg(val.substr(14u), cfg.max_page_size_override) ||
+					!::std::has_single_bit(cfg.max_page_size_override))
+				{
+					return invalid(val);
+				}
 			}
 			else if (val.starts_with("stack-size="))
 			{
-				(void)cmdline_detail::parse_u64_arg(val.substr(11u), cfg.stack_size);
+				if (!cmdline_detail::parse_u64_arg(val.substr(11u), cfg.stack_size))
+				{
+					return invalid(val);
+				}
+			}
+			else
+			{
+				return invalid(val);
 			}
 			continue;
 		}
@@ -793,6 +876,10 @@ inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
 				::std::uint64_t n{};
 				if (cmdline_detail::parse_u64_arg(args[i + 1u], n))
 				{
+					if (n == 0u || n > 65535u)
+					{
+						return invalid(arg);
+					}
 					cfg.thread_count = static_cast<::std::size_t>(n);
 					++i;
 				}
@@ -802,10 +889,11 @@ inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
 		if (consume_val(i, arg, "--threads", val) || consume_val(i, arg, "--thread-count", val))
 		{
 			::std::uint64_t n{};
-			if (cmdline_detail::parse_u64_arg(val, n))
+			if (!cmdline_detail::parse_u64_arg(val, n) || n == 0u || n > 65535u)
 			{
-				cfg.thread_count = static_cast<::std::size_t>(n);
+				return invalid(arg);
 			}
+			cfg.thread_count = static_cast<::std::size_t>(n);
 			continue;
 		}
 
@@ -831,6 +919,10 @@ inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
 			if (cmdline_detail::parse_u64_arg(val, j))
 			{
 				cfg.lto.thinlto_jobs = static_cast<::std::uint32_t>(j);
+			}
+			else
+			{
+				return invalid(arg);
 			}
 			continue;
 		}
@@ -863,38 +955,113 @@ inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
 			continue;
 		}
 
-		// Common compatibility / ignored driver flags (`-EL`, `-EB`, `--eh-frame-hdr`, `-O*`, `--demangle`, `-plugin-opt=...`, `--push-state`/`--pop-state`)
-		if (arg == "--push-state" || arg == "--pop-state" || arg == "-EL" || arg == "-EB" ||
-			arg == "-Qy" || arg == "--demangle" || arg == "--no-demangle" ||
-			arg.starts_with("-O") || arg.starts_with("--color-diagnostics") ||
-			arg.starts_with("--compress-debug-sections") || arg.starts_with("--orphan-handling") ||
-			arg.starts_with("--dependency-file") || arg.starts_with("-zbti") ||
-			arg == "--gdb-index" || arg == "--no-undefined" || arg == "--eh-frame-hdr")
+		if (arg == "--push-state")
+		{
+			states.push_back(input_state{cur_as_needed, cur_whole_archive, cur_bstatic});
+			continue;
+		}
+		if (arg == "--pop-state")
+		{
+			if (states.empty())
+			{
+				return invalid(arg);
+			}
+			auto const state{states.back()};
+			states.pop_back();
+			cur_as_needed = state.as_needed;
+			cur_whole_archive = state.whole_archive;
+			cur_bstatic = state.bstatic;
+			continue;
+		}
+		if (arg == "--no-undefined")
+		{
+			cfg.no_undefined = true;
+			cfg.allow_undefined = false;
+			continue;
+		}
+		if (consume_val(i, arg, "--compress-debug-sections", val))
+		{
+			auto const split{val.find(':')};
+			auto const level{split == ::std::string_view::npos ? ::std::string_view{} : val.substr(split + 1u)};
+			val = val.substr(0u, split);
+			cfg.compression_level = 1;
+			if (split != ::std::string_view::npos)
+			{
+				::std::uint64_t n{};
+				if (level.empty() || val == "none" || !::fast_ld::core::scan_dec_u64_fast(level, n) ||
+					(val == "zstd" ? (n < 1u || n > 22u) : n > 9u))
+				{
+					return invalid(arg);
+				}
+				cfg.compression_level = static_cast<int>(n);
+			}
+			if (val == "zlib" || val == "zlib-gabi")
+			{
+				cfg.debug_compression = ELFCOMPRESS_ZLIB_V;
+			}
+			else if (val == "zstd")
+			{
+				cfg.debug_compression = ELFCOMPRESS_ZSTD_V;
+			}
+			else if (val == "none")
+			{
+				cfg.debug_compression = 0u;
+			}
+			else
+			{
+				return invalid(arg);
+			}
+			continue;
+		}
+		if (consume_val(i, arg, "--stream-threshold-mb", val))
+		{
+			::std::uint64_t mb{};
+			if (!::fast_ld::core::scan_dec_u64_fast(val, mb) || mb < 2u || mb >= (1ULL << 44u))
+			{
+				return invalid(arg);
+			}
+			cfg.stream_threshold_bytes = mb << 20u;
+			continue;
+		}
+		auto toggle = [&](::std::string_view positive, ::std::string_view negative, bool &field) {
+			if (arg != positive && arg != negative)
+			{
+				return false;
+			}
+			field = arg == positive;
+			return true;
+		};
+		if (toggle("--lazy-dso", "--no-lazy-dso", cfg.lazy_dso) ||
+			toggle("--archive-prealloc", "--no-archive-prealloc", cfg.archive_prealloc) ||
+			toggle("--early-strip", "--no-early-strip", cfg.early_strip) ||
+			toggle("--simd-relocs", "--no-simd-relocs", cfg.simd_relocs) ||
+			toggle("--fused-output", "--no-fused-output", cfg.fused_output) ||
+			toggle("--stream-output", "--no-stream-output", cfg.stream_output) ||
+			toggle("--reuse-output", "--no-reuse-output", cfg.reuse_output))
 		{
 			continue;
 		}
-		if ((arg == "-Y" || arg == "-assert" || arg == "--exclude-libs" || arg == "-rpath-link" ||
-			 arg == "--rpath-link") &&
-			i + 1u < args.size())
-		{
-			++i;
-			continue;
-		}
-		if (arg.starts_with("--exclude-libs=") || arg.starts_with("--rpath-link=") ||
-			arg.starts_with("-rpath-link="))
+		// Compiler-driver hints that do not request additional ELF features.
+		if (arg == "-Qy" || arg == "-O" || arg == "-O0" || arg == "-O1" || arg == "-O2" || arg == "-O3")
 		{
 			continue;
 		}
-
-		// Unknown `-...` flag: tolerate silently unless obviously malformed, matching driver compatibility
 		if (arg[0] == '-')
 		{
-			continue;
+			return invalid(arg);
 		}
 
 		cfg.inputs.push_back(elf_cli_input{arg, false, cur_as_needed, cur_whole_archive, cur_bstatic, cur_start_lib});
 	}
 
+	if (cfg.strip_all && cfg.output_kind == elf_output_kind::relocatable)
+	{
+		return invalid("--strip-all with -r");
+	}
+	if (cur_start_lib || !states.empty())
+	{
+		return invalid(cur_start_lib ? "--start-lib without --end-lib" : "--push-state without --pop-state");
+	}
 	cfg.lto.pic = (cfg.output_kind == elf_output_kind::pde_exec)
 					  ? ::fast_ld::lto::pic_mode::static_non_pic
 					  : ::fast_ld::lto::pic_mode::pic_pie_or_shared;
