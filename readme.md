@@ -313,7 +313,7 @@ Building `fast_ld` automatically stages two zero-configuration drop-in replaceme
 
 ### 7.1 Build Instructions
 
-`fast_ld` automatically fetches its `fast_io` dependency at configure time via CMake `FetchContent` pinned to an **explicit immutable commit SHA** (`FAST_LD_FAST_IO_GIT_TAG`, currently `1ee4d6ed27036bc1c3e8f11c211f436eeb7109d0` from `https://github.com/MacroModel/fast_io_new.git`), ensuring 100% reproducible builds without floating branch drift or vendored headers:
+`fast_ld` automatically fetches its `fast_io` dependency at configure time via CMake `FetchContent` pinned to an **explicit immutable commit SHA** (`FAST_LD_FAST_IO_GIT_TAG`, currently `37ea3f7a720bea777b7a6ddd2171af9f2f6340a6` from `https://github.com/MacroModel/fast_io_new.git`), ensuring 100% reproducible builds without floating branch drift or vendored headers:
 
 ```bash
 # Default build (automatically fetches pinned fast_io commit via CMake FetchContent):

@@ -12,7 +12,7 @@ option(FAST_LD_STATIC_RUNTIME "Statically link libstdc++ and libgcc for portable
 set(FAST_LD_FAST_IO_DIR "" CACHE PATH "Optional local path to fast_io repository or include/ directory")
 set(FAST_LD_FAST_IO_GIT_REPO "https://github.com/MacroModel/fast_io_new.git" CACHE STRING "Git repository for fast_io FetchContent")
 # Always pin to an immutable 40-char Git commit SHA (never a floating branch) for reproducible builds.
-set(FAST_LD_FAST_IO_GIT_TAG "1ee4d6ed27036bc1c3e8f11c211f436eeb7109d0" CACHE STRING "Pinned Git commit SHA for fast_io FetchContent")
+set(FAST_LD_FAST_IO_GIT_TAG "37ea3f7a720bea777b7a6ddd2171af9f2f6340a6" CACHE STRING "Pinned Git commit SHA for fast_io FetchContent")
 
 if(FAST_LD_FAST_IO_DIR)
 	if(EXISTS "${FAST_LD_FAST_IO_DIR}/include/fast_io.h")
