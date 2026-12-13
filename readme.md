@@ -313,10 +313,23 @@ Building `fast_ld` automatically stages two zero-configuration drop-in replaceme
 
 ### 7.1 Build Instructions
 
+`fast_ld` automatically fetches its `fast_io` dependency at configure time via CMake `FetchContent` pinned to an **explicit immutable commit SHA** (`FAST_LD_FAST_IO_GIT_TAG`, currently `1ee4d6ed27036bc1c3e8f11c211f436eeb7109d0` from `https://github.com/MacroModel/fast_io_new.git`), ensuring 100% reproducible builds without floating branch drift or vendored headers:
+
 ```bash
+# Default build (automatically fetches pinned fast_io commit via CMake FetchContent):
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 32
+
+# Offline / local fast_io checkout override:
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFAST_LD_FAST_IO_DIR=/path/to/fast_io_new
+cmake --build build -j 32
+
+# Portable x86_64 release build (no -march=native, static libstdc++/libgcc):
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFAST_LD_NATIVE_ARCH=OFF -DFAST_LD_STATIC_RUNTIME=ON
+cmake --build build -j 32
 ```
+
+To upgrade `fast_io` explicitly, bump `FAST_LD_FAST_IO_GIT_TAG` in [CMakeLists.txt](CMakeLists.txt) (or pass `-DFAST_LD_FAST_IO_GIT_TAG=<40-hex-commit-sha>`).
 
 ### 7.2 Drop-In Replacement for LLVM `LLD` (`replace_lld/bin`)
 
@@ -377,13 +390,12 @@ int main()
 
 ```text
 fast_ld/
-├── CMakeLists.txt                       # C++23 build + automatic replace_fld/ & replace_lld/ staging
+├── CMakeLists.txt                       # C++23 build + pinned fast_io FetchContent + replace_fld/ & replace_lld/ staging
 ├── .clang-format                        # fast_io / fast_ld code formatting specification
 ├── include/
-│   ├── fast_io/                         # Synced fast_io C++20/23 syscall, SIMD, parallel, & crypto headers
 │   ├── fast_ld.h                        # Public single-header C++23 entry point (`#include <fast_ld.h>`)
 │   ├── fld.h                            # Short-name public header alias (`#include <fld.h>`)
-│   └── fast_ld/
+│   └── fast_ld/                         # (Note: `fast_io` headers are fetched from pinned commit via CMake FetchContent)
 │       ├── fast_ld.h                    # Multi-flavor driver & `fast_ld::link(...)` dispatcher
 │       ├── version.h                    # `flavor`, `errc`, `link_diagnostic`, `namespace fld = ::fast_ld`
 │       ├── core/

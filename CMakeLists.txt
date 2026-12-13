@@ -9,10 +9,37 @@ option(FAST_LD_NATIVE_ARCH "Enable -march=native for maximum host SIMD throughpu
 option(FAST_LD_ENABLE_ASAN "Enable AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
 option(FAST_LD_STATIC_RUNTIME "Statically link libstdc++ and libgcc for portable Linux release binaries" OFF)
 
+set(FAST_LD_FAST_IO_DIR "" CACHE PATH "Optional local path to fast_io repository or include/ directory")
+set(FAST_LD_FAST_IO_GIT_REPO "https://github.com/MacroModel/fast_io_new.git" CACHE STRING "Git repository for fast_io FetchContent")
+# Always pin to an immutable 40-char Git commit SHA (never a floating branch) for reproducible builds.
+set(FAST_LD_FAST_IO_GIT_TAG "1ee4d6ed27036bc1c3e8f11c211f436eeb7109d0" CACHE STRING "Pinned Git commit SHA for fast_io FetchContent")
+
+if(FAST_LD_FAST_IO_DIR)
+	if(EXISTS "${FAST_LD_FAST_IO_DIR}/include/fast_io.h")
+		set(FAST_LD_FAST_IO_INCLUDE_DIR "${FAST_LD_FAST_IO_DIR}/include")
+	elseif(EXISTS "${FAST_LD_FAST_IO_DIR}/fast_io.h")
+		set(FAST_LD_FAST_IO_INCLUDE_DIR "${FAST_LD_FAST_IO_DIR}")
+	else()
+		message(FATAL_ERROR "FAST_LD_FAST_IO_DIR='${FAST_LD_FAST_IO_DIR}' does not contain fast_io.h or include/fast_io.h")
+	endif()
+else()
+	include(FetchContent)
+	FetchContent_Declare(
+		fast_io
+		GIT_REPOSITORY "${FAST_LD_FAST_IO_GIT_REPO}"
+		GIT_TAG "${FAST_LD_FAST_IO_GIT_TAG}"
+		GIT_SHALLOW TRUE
+		GIT_SUBMODULES ""
+		SOURCE_SUBDIR include
+	)
+	FetchContent_MakeAvailable(fast_io)
+	set(FAST_LD_FAST_IO_INCLUDE_DIR "${fast_io_SOURCE_DIR}/include")
+endif()
+
 add_library(fast_ld_api INTERFACE)
 target_include_directories(fast_ld_api INTERFACE
 	"${CMAKE_CURRENT_SOURCE_DIR}/include"
-	"${CMAKE_CURRENT_SOURCE_DIR}/include/fast_io"
+	"${FAST_LD_FAST_IO_INCLUDE_DIR}"
 )
 
 find_package(Threads REQUIRED)
