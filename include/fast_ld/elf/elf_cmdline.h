@@ -103,6 +103,7 @@ struct elf_link_config
 	bool lazy_dso{true};
 	bool archive_prealloc{true};
 	bool early_strip{true};
+	bool merge_debug_strings{true};
 	bool mmap_relocs{true};
 	bool simd_relocs{true};
 	bool fused_output{true};
@@ -1035,6 +1036,7 @@ inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
 		if (toggle("--lazy-dso", "--no-lazy-dso", cfg.lazy_dso) ||
 			toggle("--archive-prealloc", "--no-archive-prealloc", cfg.archive_prealloc) ||
 			toggle("--early-strip", "--no-early-strip", cfg.early_strip) ||
+			toggle("--merge-debug-strings", "--no-merge-debug-strings", cfg.merge_debug_strings) ||
 			toggle("--mmap-relocs", "--no-mmap-relocs", cfg.mmap_relocs) ||
 			toggle("--simd-relocs", "--no-simd-relocs", cfg.simd_relocs) ||
 			toggle("--fused-output", "--no-fused-output", cfg.fused_output) ||

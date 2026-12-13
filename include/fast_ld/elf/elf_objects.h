@@ -60,6 +60,8 @@ struct eh_fde_piece
 	bool gc_scanned{};
 };
 
+struct debug_string_map;
+
 struct elf_input_section
 {
 	::std::uint32_t file_id{};
@@ -79,6 +81,8 @@ struct elf_input_section
 	movable_atomic<bool> alive{true};
 	bool is_comdat_discarded{};
 	bool is_eh_frame{};
+	bool has_string_relocs{};
+	debug_string_map const *merged_strings{};
 	::std::uint32_t icf_leader_file{0xFFFFFFFFu};
 	::std::uint32_t icf_leader_sec{0xFFFFFFFFu};
 	::std::uint32_t out_sec_idx{0xFFFFFFFFu};
@@ -197,7 +201,7 @@ struct local_or_global_sym_ref
 	::std::uint8_t st_bind{};
 	::std::uint8_t st_type{};
 	::std::uint8_t st_vis{};
-	::std::uint8_t reserved_pad_{};
+	bool merged_string{};
 };
 static_assert(sizeof(local_or_global_sym_ref) == 64u);
 
@@ -855,7 +859,7 @@ template <elf_machine_target Target>
 			dst.st_bind = bind_v;
 			dst.st_type = rs.type();
 			dst.st_vis = rs.visibility();
-			dst.reserved_pad_ = 0u;
+			dst.merged_string = false;
 
 			if (bind_v != STB_LOCAL_V)
 			{

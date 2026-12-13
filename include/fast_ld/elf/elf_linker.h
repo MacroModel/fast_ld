@@ -23,6 +23,7 @@
 #include "elf_arch_traits.h"
 #include "elf_cmdline.h"
 #include "elf_objects.h"
+#include "elf_debug_strings.h"
 #include "elf_synthetic.h"
 #include "elf_types.h"
 #include "linker_script.h"
@@ -195,11 +196,22 @@ template <elf_machine_target Target>
 		{
 			threads = ::std::min<::std::size_t>(threads, 12u);
 		}
-		else if (lazy_obj_bytes >= (2ULL << 30u) && lazy_obj_bytes > live_obj_bytes)
+		else if (lazy_obj_bytes > live_obj_bytes)
 		{
-			// Large archive links spend much of their time faulting and copying
-			// mapped pages. Avoid oversubscribing memory bandwidth by default.
-			threads = ::std::min<::std::size_t>(threads, 16u);
+			// Hashing string shards scales beyond the point where additional
+			// workers stop helping the page-fault and copy dominated paths.
+			if (cfg.strip_debug || cfg.strip_all)
+			{
+				threads = ::std::min<::std::size_t>(threads, 16u);
+			}
+			else if (cfg.merge_debug_strings)
+			{
+				threads = ::std::min<::std::size_t>(threads, 24u);
+			}
+			else if (lazy_obj_bytes >= (2ULL << 30u))
+			{
+				threads = ::std::min<::std::size_t>(threads, 16u);
+			}
 		}
 	}
 	bool const skip_debug{cfg.early_strip && (cfg.strip_debug || cfg.strip_all)};
@@ -3379,6 +3391,64 @@ template <elf_machine_target Target>
 		}
 	}
 
+	if (cfg.merge_debug_strings && !merged_script.has_sections_block && !cfg.strip_debug && !cfg.strip_all)
+	{
+		bool merged{};
+		for (auto &d : out_secs)
+		{
+			if (d.is_synthetic || (d.name != ".debug_str" && d.name != ".debug_line_str"))
+			{
+				continue;
+			}
+			auto const result{merge_debug_strings(d.input_secs, objects, pool, arena)};
+			if (result.data != nullptr)
+			{
+				d.is_synthetic = true;
+				d.synth_data = result.data;
+				d.size = result.size;
+				d.sh_flags |= SHF_MERGE_V | SHF_STRINGS_V;
+				d.sh_entsize = 1u;
+				merged = true;
+			}
+		}
+		if (merged)
+		{
+			// Keep the original RELA bytes mapped. Only sections referencing a
+			// pooled string need offset translation instead of the uniform LUT.
+			pool.parallel_for_index(objects.size(), [&](::std::size_t fi, ::std::size_t) noexcept {
+				auto &obj{objects[fi]};
+				if (!obj.alive.load(::std::memory_order_relaxed))
+				{
+					return;
+				}
+				bool has_strings{};
+				for (::std::size_t i{1u}; i < obj.first_global_sym && i < obj.symbols.size(); ++i)
+				{
+					auto &sym{obj.symbols[i]};
+					if (sym.st_shndx < obj.sections.size() && obj.sections[sym.st_shndx].merged_strings)
+					{
+						sym.merged_string = true;
+						has_strings = true;
+					}
+				}
+				if (has_strings)
+				{
+					for (auto &sec : obj.sections)
+					{
+						for (auto const &r : sec.relocs)
+						{
+							if (r.r_sym < obj.symbols.size() && obj.symbols[r.r_sym].merged_string)
+							{
+								sec.has_string_relocs = true;
+								break;
+							}
+						}
+					}
+				}
+			});
+		}
+	}
+
 	// Sort `.init_array` / `.fini_array` by constructor priority (`0..65535` before plain `65536`), and lay out section offsets in parallel!
 	pool.parallel_for_index(out_secs.size(), [&](::std::size_t oi, ::std::size_t) noexcept {
 		auto &osec{out_secs[oi]};
@@ -4654,7 +4724,13 @@ template <elf_machine_target Target>
 				}
 				else if (ls.st_shndx < obj.sections.size())
 				{
-					env.S = obj.sections[ls.st_shndx].out_vaddr + ls.st_value;
+					auto const &target{obj.sections[ls.st_shndx]};
+					env.S = target.out_vaddr + ls.st_value;
+					if (ls.merged_string)
+					{
+						// The architecture-specific handler adds A after resolving S.
+						env.S = target.merged_strings->translate(ls.st_value + r_addend) - r_addend;
+					}
 				}
 				env.plt_slot_va = env.S;
 				env.tls_dtpoff = static_cast<::std::int64_t>(env.S >= tls_vaddr ? (env.S - tls_vaddr) : ls.st_value);
@@ -4719,6 +4795,41 @@ template <elf_machine_target Target>
 
 		auto apply_reloc_at_loc = [&](elf_input_section const *isec, elf_object_file const &obj,
 									  normalized_reloc const &nr, ::std::byte *rel_loc, ::std::byte *sec_base_ptr) noexcept {
+			if constexpr (Target == elf_machine_target::x86_64 || Target == elf_machine_target::arm64)
+			{
+				// DW_FORM_strp, DW_FORM_line_strp and DWARF 5 string-offset
+				// tables use absolute 32/64-bit relocations on these targets.
+				constexpr bool x86{Target == elf_machine_target::x86_64};
+				bool const abs32{nr.r_type == (x86 ? 10u : 258u)};
+				bool const abs64{nr.r_type == (x86 ? 1u : 257u)};
+				if (isec->has_string_relocs && (abs32 || abs64) && nr.r_sym < obj.symbols.size() &&
+					nr.r_offset < isec->sh_size && isec->sh_size - nr.r_offset >= (abs32 ? 4u : 8u))
+				{
+					auto const &sym{obj.symbols[nr.r_sym]};
+					::std::uint64_t value{};
+					if (sym.merged_string)
+					{
+						value = obj.sections[sym.st_shndx].merged_strings->translate(sym.st_value + nr.r_addend);
+					}
+					else if constexpr (x86)
+					{
+						value = obj.x86_64_reloc_lut[nr.r_sym].abs_va + nr.r_addend;
+					}
+					else
+					{
+						value = obj.arm64_reloc_lut[nr.r_sym].abs_va + nr.r_addend;
+					}
+					if (abs32)
+					{
+						::fast_ld::core::write_le(rel_loc, static_cast<::std::uint32_t>(value));
+					}
+					else
+					{
+						::fast_ld::core::write_le(rel_loc, value);
+					}
+					return;
+				}
+			}
 			reloc_action const act{Traits::classify_reloc(nr.r_type)};
 			if (act == reloc_action::none)
 			{
@@ -4969,7 +5080,17 @@ template <elf_machine_target Target>
 				return;
 			}
 			elf_object_file const &obj{objects[isec->file_id]};
-			if constexpr (Target == elf_machine_target::x86_64)
+			if (isec->has_string_relocs)
+			{
+				for (auto const &nr : isec->relocs)
+				{
+					if (nr.r_offset < isec->sh_size)
+					{
+						apply_reloc_at_loc(isec, obj, nr, sec_dst + nr.r_offset, sec_dst);
+					}
+				}
+			}
+			else if constexpr (Target == elf_machine_target::x86_64)
 			{
 				::fast_ld::core::simd_reloc::apply_elf_x86_64_relocs_dwl_simd(
 					sec_dst,
@@ -5288,7 +5409,7 @@ template <elf_machine_target Target>
 									apply_window_reloc(*rit);
 									++rit;
 								}
-								if (sub_size > 16ULL)
+								if (sub_size > 16ULL && !isec->has_string_relocs)
 								{
 									::std::uint64_t const safe_end{sub_off + (sub_size - 16ULL)};
 									auto const int_beg{rit};
@@ -6251,7 +6372,8 @@ template <elf_machine_target Target>
 						}
 						::std::uint32_t const raw_shndx{out_secs[isec.out_sec_idx].shndx};
 						os.st_shndx = (raw_shndx >= 0xFF00u) ? static_cast<::std::uint16_t>(0xFFFFu) : static_cast<::std::uint16_t>(raw_shndx);
-						os.st_value = static_cast<typename elf_wire_types<Is64, IsBE>::uint_word>(isec.out_vaddr + ls.st_value);
+						os.st_value = static_cast<typename elf_wire_types<Is64, IsBE>::uint_word>(
+							ls.merged_string ? isec.merged_strings->translate(ls.st_value) : isec.out_vaddr + ls.st_value);
 					}
 					else
 					{

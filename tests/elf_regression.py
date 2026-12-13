@@ -25,6 +25,18 @@ def compile_source(name, code, *flags):
     run(CC, "-c", "-fPIC", *flags, name, "-o", name.split(".")[0] + ".o")
 
 
+def elf_section(path, name):
+    data = Path(path).read_bytes()
+    offset = struct.unpack_from("<Q", data, 40)[0]
+    n, strings = struct.unpack_from("<HH", data, 60)
+    headers = list(struct.iter_unpack("<IIQQQQIIQQ", data[offset:offset + n * 64]))
+    start = headers[strings][4]
+    for h in headers:
+        if data.startswith(name.encode() + b"\0", start + h[0]):
+            return data[h[4]:h[4] + h[5]]
+    raise AssertionError(f"missing {name} in {path}")
+
+
 class ElfRegression(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(dir=Path.cwd())
@@ -96,6 +108,42 @@ _start: ret
             self.assertEqual(hashlib.sha256(Path("out").read_bytes()).digest(),
                              hashlib.sha256(reference).digest(), algo)
 
+    def test_merge_debug_strings(self):
+        for i in range(3):
+            compile_source(f"debug{i}.S", f"""
+.section .debug_str,"MS",@progbits,1
+.asciz "prefix{i}"
+.Lshared: .asciz "shared-{('x' * 300)}"
+.Llocal: .asciz "local{i}"
+.section .debug_line_str,"MS",@progbits,1
+.Lfile: .asciz "same.cc"
+.section .debug_probe,"",@progbits
+.long .Lshared
+.long .Lshared+135
+.quad .Llocal
+.long .Lfile
+""")
+        objs = [f"debug{i}.o" for i in range(3)]
+        hashes = set()
+        for opt, threads in (("--no-merge-debug-strings", 4), ("--merge-debug-strings", 1),
+                             ("--merge-debug-strings", 8)):
+            run(FLD, "-shared", *objs, opt, f"--thread-count={threads}", "--build-id=fast",
+                "-o", "lib.so")
+            strings = elf_section("lib.so", ".debug_str")
+            lines = elf_section("lib.so", ".debug_line_str")
+            refs = elf_section("lib.so", ".debug_probe")
+            n = 3 if opt.startswith("--no-") else 1
+            self.assertEqual(strings.count(b"shared-"), n)
+            self.assertEqual(lines, b"same.cc\0" * n)
+            for i, (start, middle, local, file) in enumerate(struct.iter_unpack("<IIQI", refs)):
+                self.assertTrue(strings.startswith(b"shared-", start))
+                self.assertEqual(middle, start + 135)
+                self.assertTrue(strings.startswith(f"local{i}\0".encode(), local))
+                self.assertTrue(lines.startswith(b"same.cc\0", file))
+            if n == 1:
+                hashes.add(hashlib.sha256(Path("lib.so").read_bytes()).digest())
+        self.assertEqual(len(hashes), 1)
+
     def test_relocatable_comdat(self):
         compile_source("main.c", "extern int f(void); int main(void){return f()!=42;}")
         compile_source("group.S", """
@@ -150,18 +198,7 @@ answer: .long 42
                 run(FLD, mode, "debug.o", "--compress-debug-sections=" + algo, "-o", algo)
                 run("llvm-dwarfdump", "--verify", algo)
                 if algo == "zlib":
-                    def debug_info(path):
-                        data = Path(path).read_bytes()
-                        offset = struct.unpack_from("<Q", data, 40)[0]
-                        n, strings = struct.unpack_from("<HH", data, 60)
-                        headers = list(struct.iter_unpack("<IIQQQQIIQQ", data[offset:offset + n * 64]))
-                        start = headers[strings][4]
-                        for h in headers:
-                            if data.startswith(b".debug_info\0", start + h[0]):
-                                return data[h[4]:h[4] + h[5]]
-                        self.fail("missing .debug_info")
-
-                    raw, encoded = debug_info("none"), debug_info("zlib")
+                    raw, encoded = elf_section("none", ".debug_info"), elf_section("zlib", ".debug_info")
                     self.assertEqual(struct.unpack_from("<IIQ", encoded), (1, 0, len(raw)))
                     self.assertEqual(zlib.decompress(encoded[24:]), raw)
                 if algo != "none":
@@ -172,7 +209,7 @@ answer: .long 42
     def test_switches(self):
         compile_source("check.c", "int main(void){return 0;}", "-g")
         flags = ["lazy-dso", "mmap-relocs", "simd-relocs", "early-strip", "archive-prealloc",
-                 "reuse-output", "stream-output", "fused-output"]
+                 "reuse-output", "stream-output", "fused-output", "merge-debug-strings"]
         for prefix in ("", "no-"):
             run(CC, "--ld-path=" + FLD, "check.o", "-Wl,-S,--build-id=fast",
                 *["-Wl,--" + prefix + name for name in flags], "-o", "app")
