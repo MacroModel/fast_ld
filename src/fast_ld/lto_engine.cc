@@ -221,7 +221,6 @@ inline constexpr char const *liblto_default_candidates[]{
 	"/usr/local/opt/llvm/lib/libLTO.dylib",
 	"/Library/Developer/CommandLineTools/usr/lib/libLTO.dylib",
 #else
-	"/home/macromodel/Documents/tool-chain/x86_64-linux-gnu-llvm/lib/libLTO.so",
 	"libLTO.so",
 	"/usr/lib/llvm-24/lib/libLTO.so",
 	"/usr/lib/llvm-23/lib/libLTO.so",
