@@ -99,6 +99,8 @@ These optimizations are enabled by default on eligible inputs. Each accepts its 
 |---|---|
 | `--archive-prealloc` | Reserve symbol and COMDAT slots based on archive globals and definitions. Growth remains available with this disabled. |
 | `--lazy-dso` | Probe GNU hash tables directly for small links without LTO when supported by the input DSO. |
+| `--merge-debug-strings` | Deduplicate eligible `.debug_str` and `.debug_line_str` sections in final links. Disable to save processing time at the cost of larger debug binaries. |
+| `--parallel-compression` | Let zstd compress large sections in parallel when compression is requested. The flag by itself does not enable compression. |
 | `--mmap-relocs` | Read eligible ELF64 little-endian RELA tables in place. Disable to materialize relocation records in the arena. |
 | `--simd-relocs` | Use vector relocation batches on x86-64 and AArch64. The scalar path keeps the symbol lookup table. |
 | `--early-strip` | Skip parsing debug payloads and normalizing their relocations when `-S` or `-s` already discards them. |
@@ -106,11 +108,13 @@ These optimizations are enabled by default on eligible inputs. Each accepts its 
 | `--fused-output` | Combine copying, relocation and hashing for large non-allocated sections. Disabling this also disables sliding-window output. |
 | `--stream-output` | Allow sliding-window output for eligible files on POSIX. The default threshold is 24 GiB. `--stream-threshold-mb=N` overrides `FAST_LD_STREAM_THRESHOLD_MB` in MiB, with a minimum of 2. |
 
-Use `--thread-count=N` or `--no-threads` to override automatic worker selection. Native links dominated by at least 2 GiB of lazy archive members default to at most 16 workers. `--perf` reports worker count, output mode and phase times for final ELF links.
+Use `--thread-count=N` or `--no-threads` to override automatic worker selection. For native links dominated by lazy archive inputs, automatic selection caps workers at 16 for stripped output and 24 when debug string merging is enabled. With merging disabled, the 16-worker cap applies from 2 GiB of lazy inputs. Smaller links can use fewer workers. `--perf` reports worker count, output mode and phase times for final ELF links.
 
 * `--no-undefined` and `-z defs` reject unresolved strong references from live input relocations when building a shared library. `-z undefs` relaxes the check. Unknown ELF flags and unsupported output options produce diagnostics.
-* `--compress-debug-sections=none` is the default. `zlib` and `zstd` use level 1 by default. Optional levels use `zlib:0` through `zlib:9` or `zstd:1` through `zstd:22`. These modes need the corresponding runtime library. Sections that would grow stay uncompressed. Compression runs after relocations and before hashing, uses scratch space per active section, and disables streaming, fused output and in-place reuse.
-* To run the [ELF regression tests](tests/elf_regression.py) on x86-64 Linux, run `python3 /path/to/fast_ld/tests/elf_regression.py /path/to/fld` from a writable scratch directory. The tests use Clang, LLD, GNU binutils, llvm-dwarfdump, zlib and zstd.
+* Debug string merging uses byte-aligned, NUL-terminated `SHF_MERGE | SHF_STRINGS` inputs with one-byte entries. Offsets into the middle of strings are translated too. The linker keeps the original layout for `-r`, custom `SECTIONS` layouts, externally visible definitions, nonconforming input tables, NUL-dense tables exceeding the scratch budget, or a combined table of 4 GiB or more.
+* `--compress-debug-sections=none` is the default. `zlib` and `zstd` use level 1 by default. Optional levels use `zlib:0` through `zlib:9` or `zstd:1` through `zstd:22`. These modes need the corresponding runtime library. Sections that would grow stay uncompressed. Compression runs after relocations and before hashing, uses scratch space per active section, and disables streaming, fused output and in-place reuse. For pre-compression files up to 2 GiB the writer requests an anonymous buffer and commits the final byte count. Larger files keep file-backed staging.
+* With zstd headers from 1.4 or newer and a compatible multithreaded runtime, sections of at least 16 MiB can share up to 24 codec workers at levels 1 through 6. The encoder falls back to one call per section when workers are unavailable. For reproducible compressed bytes across worker counts use `--no-parallel-compression` with a fixed codec version and level.
+* To run the [ELF regression tests](tests/elf_regression.py) on x86-64 Linux, run `python3 /path/to/fast_ld/tests/elf_regression.py /path/to/fld` from a writable scratch directory. The tests use Clang, LLD, GNU binutils, llvm-objcopy, llvm-dwarfdump, zlib and zstd.
 
 ---
 

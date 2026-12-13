@@ -205,6 +205,7 @@ errc link_elf_invocation(
 		::fast_io::io::println(::fast_io::out(), active_version_banner(), "\nUsage: fld [options] file...\n"
 			"  --thread-count=N  --no-threads  --perf\n"
 			"  --[no-]archive-prealloc  --[no-]early-strip\n"
+			"  --[no-]parallel-compression  (default on for large zstd sections)\n"
 			"  --[no-]merge-debug-strings  (default on for eligible debug string tables)\n"
 			"  --[no-]lazy-dso  --[no-]mmap-relocs  --[no-]simd-relocs  --[no-]reuse-output\n"
 			"  --[no-]fused-output  --[no-]stream-output  (default on, automatic thresholds)\n"

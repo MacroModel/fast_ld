@@ -206,10 +206,27 @@ answer: .long 42
                     self.assertIn(" C ", next(line for line in run("readelf", "-WS", algo).splitlines()
                                                if " .debug_info " in line))
 
+    def test_large_debug_compression(self):
+        compile_source("payload.S", """
+.section .debug_payload,"",@progbits
+.ascii "first"
+.zero 17825792
+.ascii "last"
+""")
+        raw = elf_section("payload.o", ".debug_payload")
+        for mode in ("-shared", "-r"):
+            for strategy in ("--parallel-compression", "--no-parallel-compression"):
+                run(FLD, mode, "payload.o", "--compress-debug-sections=zstd", strategy,
+                    "--thread-count=4", "-o", "out")
+                self.assertLess(Path("out").stat().st_size, len(raw) // 2)
+                run("llvm-objcopy", "--decompress-debug-sections", "out", "unpacked")
+                self.assertEqual(elf_section("unpacked", ".debug_payload"), raw)
+
     def test_switches(self):
         compile_source("check.c", "int main(void){return 0;}", "-g")
         flags = ["lazy-dso", "mmap-relocs", "simd-relocs", "early-strip", "archive-prealloc",
-                 "reuse-output", "stream-output", "fused-output", "merge-debug-strings"]
+                 "reuse-output", "stream-output", "fused-output", "merge-debug-strings",
+                 "parallel-compression"]
         for prefix in ("", "no-"):
             run(CC, "--ld-path=" + FLD, "check.o", "-Wl,-S,--build-id=fast",
                 *["-Wl,--" + prefix + name for name in flags], "-o", "app")

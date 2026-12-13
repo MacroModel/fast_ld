@@ -4554,6 +4554,7 @@ template <elf_machine_target Target>
 		::std::uint64_t relro_beg{~::std::uint64_t{0}};
 		::std::uint64_t relro_off{};
 		::std::uint64_t relro_end{};
+		::std::uint64_t relro_file_end{};
 		for (::std::uint32_t oidx : sec_order)
 		{
 			auto const &d{out_secs[oidx]};
@@ -4568,6 +4569,10 @@ template <elf_machine_target Target>
 					relro_beg = d.vaddr;
 					relro_off = d.file_offset;
 				}
+				if (d.sh_type != SHT_NOBITS_V)
+				{
+					relro_file_end = ::std::max(relro_file_end, d.file_offset + d.size);
+				}
 				if (d.vaddr + d.size > relro_end)
 				{
 					relro_end = d.vaddr + d.size;
@@ -4577,7 +4582,10 @@ template <elf_machine_target Target>
 		if (relro_beg != ~::std::uint64_t{0} && relro_end > relro_beg)
 		{
 			::std::uint64_t const sz_aligned{::fast_ld::core::align_up(relro_end, page_sz) - relro_beg};
-			push_phdr(PT_GNU_RELRO_V, PF_R_V, relro_off, relro_beg, relro_beg, sz_aligned, sz_aligned, 1u);
+			// Only the memory range extends to the page boundary. A small
+			// or compressed file can end before the corresponding file offset.
+			auto const filesz{relro_file_end > relro_off ? relro_file_end - relro_off : 0u};
+			push_phdr(PT_GNU_RELRO_V, PF_R_V, relro_off, relro_beg, relro_beg, filesz, sz_aligned, 1u);
 		}
 	}
 
@@ -4661,7 +4669,8 @@ template <elf_machine_target Target>
 		else
 #endif
 		{
-			mem_out.emplace(cfg.output_path, static_cast<::std::size_t>(total_file_bytes), true, cfg.reuse_output && !cfg.debug_compression);
+			mem_out.emplace(cfg.output_path, static_cast<::std::size_t>(total_file_bytes), true,
+							cfg.reuse_output && !cfg.debug_compression, cfg.debug_compression != 0u);
 			base = mem_out->data();
 			__builtin_memset(base, 0, static_cast<::std::size_t>(hdrs_end_off));
 			if (mem_out->reused_existing())
@@ -6429,7 +6438,8 @@ template <elf_machine_target Target>
 
 		auto final_size{static_cast<::std::size_t>(total_file_bytes)};
 		if (cfg.debug_compression && !compress_debug_sections<Is64, IsBE>(
-				pool, cfg.debug_compression, cfg.compression_level, base, shdrs, shstrtab.bytes(), final_size, diag))
+				pool, cfg.debug_compression, cfg.compression_level, cfg.parallel_compression,
+				base, shdrs, shstrtab.bytes(), final_size, diag))
 		{
 			return false;
 		}

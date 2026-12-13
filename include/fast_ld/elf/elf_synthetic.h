@@ -1024,7 +1024,8 @@ template <elf_machine_target Target>
 	try
 #endif
 	{
-		::fast_ld::core::transactional_output_file out{cfg.output_path, static_cast<::std::size_t>(file_off), false, cfg.reuse_output && !cfg.debug_compression};
+		::fast_ld::core::transactional_output_file out{cfg.output_path, static_cast<::std::size_t>(file_off), false,
+			cfg.reuse_output && !cfg.debug_compression, cfg.debug_compression != 0u};
 		::std::byte *base{out.data()};
 		if (out.reused_existing())
 		{
@@ -1147,7 +1148,8 @@ template <elf_machine_target Target>
 		__builtin_memcpy(base + shdr_off, shdrs.data(), static_cast<::std::size_t>(total_shdrs) * sizeof(Shdr));
 		auto final_size{static_cast<::std::size_t>(file_off)};
 		if (cfg.debug_compression && !compress_debug_sections<Is64, IsBE>(
-				pool, cfg.debug_compression, cfg.compression_level, base, shdrs, shstrtab.bytes(), final_size, diag))
+				pool, cfg.debug_compression, cfg.compression_level, cfg.parallel_compression,
+				base, shdrs, shstrtab.bytes(), final_size, diag))
 		{
 			return false;
 		}

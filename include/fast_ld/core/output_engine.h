@@ -116,12 +116,16 @@ public:
 	transactional_output_file(transactional_output_file const &) = delete;
 	transactional_output_file &operator=(transactional_output_file const &) = delete;
 
-	transactional_output_file(::std::string_view output_path, ::std::size_t exact_bytes, bool executable = true, bool reuse = true)
+	transactional_output_file(::std::string_view output_path, ::std::size_t exact_bytes, bool executable = true, bool reuse = true,
+							  bool compressing = false)
 		: total_size_{exact_bytes},
 		  is_null_sink_{is_null_sink_path(output_path)}
 	{
 		::fast_io::region_writer_options opts{};
-		opts.prefer_anonymous_writeback = (exact_bytes <= anonymous_writeback_cutoff);
+		// Compression changes the final length. Avoid dirtying the entire
+		// uncompressed file, but keep larger links backed by the filesystem.
+		opts.prefer_anonymous_writeback = exact_bytes <= anonymous_writeback_cutoff ||
+			(compressing && exact_bytes <= (2ULL << 30u));
 		opts.hugepage_hint = (exact_bytes >= (2u * 1024u * 1024u));
 		opts.populate_write_hint = false;
 		opts.preallocate_hint = false;

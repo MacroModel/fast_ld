@@ -9,6 +9,9 @@
 
 #if !defined(_WIN32)
 #include <dlfcn.h>
+#if __has_include(<zstd.h>)
+#include <zstd.h>
+#endif
 #endif
 
 #include "../core/input_engine.h"
@@ -27,6 +30,46 @@ struct debug_encoder
 	zlib_fn zlib{};
 	zstd_fn zstd{};
 	bound_fn bound{};
+#if defined(ZSTD_VERSION_NUMBER) && ZSTD_VERSION_NUMBER >= 10400
+	decltype(&::ZSTD_createCCtx) create{};
+	decltype(&::ZSTD_freeCCtx) destroy{};
+	decltype(&::ZSTD_CCtx_setParameter) set{};
+	decltype(&::ZSTD_compress2) compress{};
+	decltype(&::ZSTD_isError) is_error{};
+#endif
+
+	// Keep one standard frame per ELF section. Parallelize within a large
+	// frame only if the runtime codec supports workers. All setup failures
+	// fall back to the single-call encoder.
+	[[nodiscard]] ::std::size_t encode_zstd(void *dst, ::std::size_t cap, void const *src,
+										  ::std::size_t size, int level, int workers) const noexcept
+	{
+#if defined(ZSTD_VERSION_NUMBER) && ZSTD_VERSION_NUMBER >= 10400
+		if (workers > 0 && create && destroy && set && compress && is_error)
+		{
+			if (auto *ctx{create()})
+			{
+				if (!is_error(set(ctx, ZSTD_c_compressionLevel, level)) &&
+					!is_error(set(ctx, ZSTD_c_nbWorkers, workers)))
+				{
+					auto const written{compress(ctx, dst, cap, src, size)};
+					destroy(ctx);
+					if (!is_error(written))
+					{
+						return written;
+					}
+				}
+				else
+				{
+					destroy(ctx);
+				}
+			}
+		}
+#else
+		(void)workers;
+#endif
+		return zstd(dst, cap, src, size, level);
+	}
 
 	static debug_encoder load(::std::uint32_t kind) noexcept
 	{
@@ -51,8 +94,16 @@ struct debug_encoder
 			}
 			if (h)
 			{
-				return {nullptr, reinterpret_cast<zstd_fn>(::dlsym(h, "ZSTD_compress")),
-						reinterpret_cast<bound_fn>(::dlsym(h, "ZSTD_compressBound"))};
+				debug_encoder result{nullptr, reinterpret_cast<zstd_fn>(::dlsym(h, "ZSTD_compress")),
+									 reinterpret_cast<bound_fn>(::dlsym(h, "ZSTD_compressBound"))};
+#if defined(ZSTD_VERSION_NUMBER) && ZSTD_VERSION_NUMBER >= 10400
+				result.create = reinterpret_cast<decltype(result.create)>(::dlsym(h, "ZSTD_createCCtx"));
+				result.destroy = reinterpret_cast<decltype(result.destroy)>(::dlsym(h, "ZSTD_freeCCtx"));
+				result.set = reinterpret_cast<decltype(result.set)>(::dlsym(h, "ZSTD_CCtx_setParameter"));
+				result.compress = reinterpret_cast<decltype(result.compress)>(::dlsym(h, "ZSTD_compress2"));
+				result.is_error = reinterpret_cast<decltype(result.is_error)>(::dlsym(h, "ZSTD_isError"));
+#endif
+				return result;
 			}
 			return {};
 		}()};
@@ -68,7 +119,8 @@ struct debug_encoder
 // compact in file order and write the new section table before hashing the file.
 template <bool Is64, bool IsBE>
 [[nodiscard]] inline bool compress_debug_sections(
-	::fast_ld::core::linker_thread_pool &pool, ::std::uint32_t kind, int level, ::std::byte *base,
+	::fast_ld::core::linker_thread_pool &pool, ::std::uint32_t kind, int level, bool parallel,
+	::std::byte *base,
 	::fast_ld::core::fld_vec<ElfShdr<Is64, IsBE>> &headers, ::std::byte const *names,
 	::std::size_t &file_size, link_diagnostic &diag)
 {
@@ -88,6 +140,7 @@ template <bool Is64, bool IsBE>
 	::fast_ld::core::fld_vec<Shdr *> order{};
 	::fast_ld::core::fld_vec<Shdr *> debug{};
 	::std::size_t first{file_size};
+	::std::uint64_t debug_bytes{};
 	for (::std::size_t i{1u}; i < headers.size(); ++i)
 	{
 		auto &sh{headers[i]};
@@ -101,6 +154,7 @@ template <bool Is64, bool IsBE>
 		{
 			first = ::std::min(first, static_cast<::std::size_t>(sh.sh_offset));
 			debug.push_back(__builtin_addressof(sh));
+			debug_bytes += sh.sh_size;
 		}
 	}
 	if (debug.empty())
@@ -133,7 +187,15 @@ template <bool Is64, bool IsBE>
 		}
 		else
 		{
-			written = enc.zstd(tmp.get(), cap, src, size, level);
+			// Share a bounded worker budget in proportion to section size.
+			// High compression levels may need substantial per-worker memory.
+			int workers{};
+			if (parallel && level <= 6 && pool.thread_count() > 1u && size >= (16u << 20u))
+			{
+				auto const budget{::std::min<::std::size_t>(pool.thread_count(), 24u)};
+				workers = static_cast<int>((static_cast<::std::uint64_t>(budget) * size) / debug_bytes);
+			}
+			written = enc.encode_zstd(tmp.get(), cap, src, size, level, workers);
 			if (written > cap)
 			{
 				failed.store(true, ::std::memory_order_relaxed);
