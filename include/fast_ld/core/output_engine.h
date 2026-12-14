@@ -128,7 +128,9 @@ public:
 			(compressing && exact_bytes <= (2ULL << 30u));
 		opts.hugepage_hint = (exact_bytes >= (2u * 1024u * 1024u));
 		opts.populate_write_hint = false;
-		opts.preallocate_hint = false;
+		// Preallocate contiguous extents on new files >= 2 MiB to eliminate ext4 delayed-alloc page_mkwrite contention
+		// and enable 2 MiB large file folios (also cutting munmap teardown dramatically).
+		opts.preallocate_hint = !opts.prefer_anonymous_writeback && (exact_bytes >= (2u * 1024u * 1024u));
 		opts.allow_anonymous_fallback = true;
 		opts.async_unmap_on_close = opts.prefer_anonymous_writeback;
 
@@ -170,9 +172,9 @@ public:
 					S_ISREG(st.st_mode) && st.st_nlink == 1u && st.st_uid == ::geteuid())
 				{
 					::fast_io::region_writer_options reuse_opts{};
-					reuse_opts.hugepage_hint = (exact_bytes >= anonymous_writeback_cutoff);
+					reuse_opts.hugepage_hint = (exact_bytes >= (2u * 1024u * 1024u));
 					reuse_opts.populate_write_hint = false;
-					reuse_opts.preallocate_hint = false;
+					reuse_opts.preallocate_hint = (exact_bytes >= (2u * 1024u * 1024u));
 					reuse_opts.allow_anonymous_fallback = true;
 					reuse_opts.async_unmap_on_close = false; // Ensure `i_writecount == 0` before `commit()` returns!
 					reuse_opts.prefer_anonymous_writeback = false;

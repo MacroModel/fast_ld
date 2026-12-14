@@ -85,6 +85,7 @@ class concurrent_bump_arena
 	{
 		slab_node *next{};
 		::std::size_t capacity{};
+		::std::size_t alloc_bytes{};
 		::std::atomic<::std::size_t> offset{};
 	};
 
@@ -108,6 +109,7 @@ class concurrent_bump_arena
 	::std::atomic<slab_node *> head_{nullptr};
 	::std::atomic<::std::size_t> next_slab_hint_{initial_slab_bytes};
 	::std::uint64_t arena_uid_{next_arena_uid_.fetch_add(1u, ::std::memory_order_relaxed)};
+	::std::mutex slab_alloc_mtx_{};
 
 	[[nodiscard]] static tlab_state &thread_tlab() noexcept
 	{
@@ -126,13 +128,15 @@ class concurrent_bump_arena
 		}
 		::std::size_t const target_payload{(hint > hdr_sz) ? (hint - hdr_sz) : initial_slab_bytes};
 		::std::size_t const cap{min_payload > target_payload ? min_payload : target_payload};
-		::std::byte *raw{byte_alloc::allocate(hdr_sz + cap)};
+		::std::size_t const total_alloc{hdr_sz + cap};
+		::std::byte *raw{byte_alloc::allocate(total_alloc)};
 		if (raw == nullptr) [[unlikely]]
 		{
 			::fast_io::fast_terminate();
 		}
 		auto *node{::new (static_cast<void *>(raw)) slab_node{}};
 		node->capacity = cap;
+		node->alloc_bytes = total_alloc;
 		node->offset.store(0u, ::std::memory_order_relaxed);
 
 		slab_node *old_head{head_.load(::std::memory_order_relaxed)};
@@ -147,25 +151,37 @@ class concurrent_bump_arena
 	[[nodiscard]] ::std::byte *allocate_from_shared_slab(::std::size_t n, ::std::size_t align) noexcept
 	{
 		constexpr ::std::size_t hdr_sz{slab_hdr_bytes};
+		auto try_claim = [&](slab_node *cur) noexcept -> ::std::byte * {
+			if (cur == nullptr)
+			{
+				return nullptr;
+			}
+			::std::size_t off{cur->offset.load(::std::memory_order_relaxed)};
+			for (;;)
+			{
+				::std::size_t const aligned{(off + align - 1u) & ~(align - 1u)};
+				if (aligned + n > cur->capacity)
+				{
+					return nullptr;
+				}
+				if (cur->offset.compare_exchange_weak(
+						off, aligned + n, ::std::memory_order_relaxed, ::std::memory_order_relaxed))
+				{
+					return reinterpret_cast<::std::byte *>(cur) + hdr_sz + aligned;
+				}
+			}
+		};
 		for (;;)
 		{
-			slab_node *cur{head_.load(::std::memory_order_acquire)};
-			if (cur != nullptr)
+			if (::std::byte *p{try_claim(head_.load(::std::memory_order_acquire))}; p != nullptr) [[likely]]
 			{
-				::std::size_t off{cur->offset.load(::std::memory_order_relaxed)};
-				for (;;)
-				{
-					::std::size_t const aligned{(off + align - 1u) & ~(align - 1u)};
-					if (aligned + n > cur->capacity)
-					{
-						break;
-					}
-					if (cur->offset.compare_exchange_weak(
-							off, aligned + n, ::std::memory_order_relaxed, ::std::memory_order_relaxed))
-					{
-						return reinterpret_cast<::std::byte *>(cur) + hdr_sz + aligned;
-					}
-				}
+				return p;
+			}
+			// Serialize slab creation with double-checked locking so 28 threads never race to mmap 28 duplicate slabs!
+			::std::lock_guard<::std::mutex> lk{slab_alloc_mtx_};
+			if (::std::byte *p{try_claim(head_.load(::std::memory_order_acquire))}; p != nullptr)
+			{
+				return p;
 			}
 			(void)alloc_new_slab(n + align);
 		}
@@ -185,12 +201,11 @@ public:
 	{
 		arena_uid_ = next_arena_uid_.fetch_add(1u, ::std::memory_order_relaxed);
 		next_slab_hint_.store(initial_slab_bytes, ::std::memory_order_relaxed);
-		constexpr ::std::size_t hdr_sz{slab_hdr_bytes};
 		slab_node *cur{head_.exchange(nullptr, ::std::memory_order_acquire)};
 		while (cur != nullptr)
 		{
 			slab_node *nxt{cur->next};
-			::std::size_t const total{hdr_sz + cur->capacity};
+			::std::size_t const total{cur->alloc_bytes};
 			cur->~slab_node();
 			byte_alloc::deallocate_n(reinterpret_cast<::std::byte *>(cur), total);
 			cur = nxt;

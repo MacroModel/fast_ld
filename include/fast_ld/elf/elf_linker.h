@@ -2026,8 +2026,16 @@ template <elf_machine_target Target>
 	};
 
 	::std::atomic<bool> undef_error{false};
-	::std::atomic<::std::uint32_t> local_got_relocs_needed{0u};
-	::std::atomic<::std::uint32_t> abs_dyn_relocs_upper_bound{0u};
+	// Each worker owns one object's candidates. The referenced relocations
+	// remain stable until after GOT assignment, including live CIE/FDEs.
+	struct reloc_scan_result
+	{
+		::fast_ld::core::fld_vec<normalized_reloc const *> local_got{};
+		::fast_ld::core::fld_vec<elf_input_section *> eh{};
+		::fast_ld::core::fld_vec<::std::uint32_t> writable{};
+		bool has_abs_dyn{};
+	};
+	::fast_ld::core::fld_vec<reloc_scan_result> scan_results(objects.size());
 	::std::atomic<bool> needs_tls_ld_module_slot{false};
 
 	// Reuse the relocation walk to find the common one-table-per-object
@@ -2049,7 +2057,7 @@ template <elf_machine_target Target>
 		}
 		for (::std::size_t si{1u}; si < obj.sections.size(); ++si)
 		{
-			elf_input_section const &sec{obj.sections[si]};
+			elf_input_section &sec{obj.sections[si]};
 			if (!early_strings.empty() && sec.name == ".debug_str" && sec.alive.load(::std::memory_order_relaxed))
 			{
 				early_strings[fi] = &obj.sections[si];
@@ -2057,6 +2065,16 @@ template <elf_machine_target Target>
 			if (!sec.alive.load(::std::memory_order_relaxed) || (sec.sh_flags & SHF_ALLOC_V) == 0u)
 			{
 				continue;
+			}
+			// Retain the two sparse section lists needed after symbol resolution.
+			// Dynamic relocations are classified only after dynsym assignment.
+			if (sec.is_eh_frame || sec.name == ".eh_frame")
+			{
+				scan_results[fi].eh.push_back(&sec);
+			}
+			if ((sec.sh_flags & SHF_WRITE_V) != 0u && !sec.relocs.empty())
+			{
+				scan_results[fi].writable.push_back(static_cast<::std::uint32_t>(si));
 			}
 			for_each_live_reloc(sec, [&](normalized_reloc const &nr) {
 				reloc_action const act{Traits::classify_reloc(nr.r_type)};
@@ -2067,9 +2085,21 @@ template <elf_machine_target Target>
 				auto const &ls{obj.symbols[nr.r_sym]};
 				if (ls.st_bind == STB_LOCAL_V)
 				{
+					// An allocated section can also store offsets into a debug
+					// string table. Remember it during the existing relocation
+					// walk so the writer doesn't use unadjusted lookup values.
+					if (merge_strings && ls.st_shndx < obj.sections.size())
+					{
+						auto const &target{obj.sections[ls.st_shndx]};
+						if ((target.sh_flags & SHF_ALLOC_V) == 0u &&
+							(target.name == ".debug_str" || target.name == ".debug_line_str"))
+						{
+							sec.has_string_relocs = true;
+						}
+					}
 					if (act == reloc_action::got_rel || act == reloc_action::got_pcrelx || act == reloc_action::tls_ie)
 					{
-						local_got_relocs_needed.fetch_add(1u, ::std::memory_order_relaxed);
+						scan_results[fi].local_got.push_back(&nr);
 					}
 					else if (act == reloc_action::tls_ld)
 					{
@@ -2077,7 +2107,7 @@ template <elf_machine_target Target>
 					}
 					else if (act == reloc_action::abs_or_dyn && is_pic_output && (sec.sh_flags & SHF_WRITE_V) != 0u)
 					{
-						abs_dyn_relocs_upper_bound.fetch_add(1u, ::std::memory_order_relaxed);
+						scan_results[fi].has_abs_dyn = true;
 					}
 					return;
 				}
@@ -2197,7 +2227,7 @@ template <elf_machine_target Target>
 					{
 						if (preempt || is_pic_output)
 						{
-							abs_dyn_relocs_upper_bound.fetch_add(1u, ::std::memory_order_relaxed);
+							scan_results[fi].has_abs_dyn = true;
 							if (preempt)
 							{
 								set_sym_flags_ttas(pl.flags, SYM_FLAG_NEEDS_DYNSYM);
@@ -2278,6 +2308,16 @@ template <elf_machine_target Target>
 	::fast_ld::core::fld_vec<local_got_entry> local_gots{};
 	::fast_ld::core::fld_vec<::std::uint32_t> local_got_ht{};
 	::std::size_t local_got_ht_mask{};
+	// On x86-64 the relocation addend (typically -4 for RIP-relative
+	// addressing) is consumed by the instruction referencing the GOT.
+	// The slot itself always holds the unadjusted symbol address or TLS offset.
+	auto local_got_addend = [](::std::int64_t add) noexcept -> ::std::int64_t {
+		if constexpr (Target == elf_machine_target::x86_64)
+		{
+			return 0;
+		}
+		return add;
+	};
 	auto hash_local_got_key = [](::std::uint32_t fid, ::std::uint32_t sid, ::std::int64_t add, bool tie) noexcept -> ::std::uint64_t {
 		::std::uint64_t h{(static_cast<::std::uint64_t>(fid) << 32u) | sid};
 		h ^= static_cast<::std::uint64_t>(add) * 0x9E3779B97F4A7C15ULL;
@@ -2312,8 +2352,9 @@ template <elf_machine_target Target>
 	// Symbol layout does not need the debug-string offsets. Let the same
 	// pool process strings while the caller builds the dynamic tables.
 	// The future joins before early_strings or the pool can be destroyed.
+	debug_string_verifier string_check{cfg.verify_debug_strings};
 	auto merge_table = [&](auto const &inputs) {
-		return merge_debug_strings(inputs, objects, pool, arena, cfg.direct_debug_strings, cfg.simd_debug_strings);
+		return merge_debug_strings(inputs, objects, pool, arena, cfg.direct_debug_strings, cfg.simd_debug_strings, string_check);
 	};
 	::std::future<debug_string_pool> pending_strings{};
 	if (!early_strings.empty())
@@ -2345,7 +2386,14 @@ template <elf_machine_target Target>
 		num_got_slots += 2u;
 	}
 
-	if (::std::size_t const est_lg{local_got_relocs_needed.load(::std::memory_order_relaxed)}; est_lg != 0u)
+	::std::size_t est_lg{};
+	bool has_abs_dyn{};
+	for (auto const &result : scan_results)
+	{
+		est_lg += result.local_got.size();
+		has_abs_dyn |= result.has_abs_dyn;
+	}
+	if (est_lg != 0u)
 	{
 		::std::size_t lg_cap{64u};
 		while (lg_cap < est_lg * 2u + 16u)
@@ -2356,47 +2404,38 @@ template <elf_machine_target Target>
 		local_got_ht_mask = lg_cap - 1u;
 		local_gots.reserve(est_lg);
 
-		for (auto const &obj : objects)
+		// Retain input order for deterministic slot numbers without a
+		// second serial walk over every allocated section and relocation.
+		for (::std::size_t fi{}; fi != objects.size(); ++fi)
 		{
-			if (!obj.alive.load(::std::memory_order_relaxed))
+			auto const &obj{objects[fi]};
+			for (auto const *rel : scan_results[fi].local_got)
 			{
-				continue;
-			}
-			for (auto const &sec : obj.sections)
-			{
-				if (!sec.alive.load(::std::memory_order_relaxed) || (sec.sh_flags & SHF_ALLOC_V) == 0u)
+				auto const &nr{*rel};
+				reloc_action const act{Traits::classify_reloc(nr.r_type)};
+				bool const is_tie{act == reloc_action::tls_ie};
+				auto const slot_addend{local_got_addend(nr.r_addend)};
+				::std::size_t pos{
+					static_cast<::std::size_t>(hash_local_got_key(obj.file_id, nr.r_sym, slot_addend, is_tie)) &
+					local_got_ht_mask};
+				for (;;)
 				{
-					continue;
-				}
-				for_each_live_reloc(sec, [&](normalized_reloc const &nr) {
-					reloc_action const act{Traits::classify_reloc(nr.r_type)};
-					if ((act == reloc_action::got_rel || act == reloc_action::got_pcrelx || act == reloc_action::tls_ie) &&
-						nr.r_sym < obj.symbols.size() && obj.symbols[nr.r_sym].st_bind == STB_LOCAL_V)
+					::std::uint32_t const cur{local_got_ht[pos]};
+					if (cur == 0xFFFFFFFFu)
 					{
-						bool const is_tie{act == reloc_action::tls_ie};
-						::std::size_t pos{
-							static_cast<::std::size_t>(hash_local_got_key(obj.file_id, nr.r_sym, nr.r_addend, is_tie)) &
-							local_got_ht_mask};
-						for (;;)
-						{
-							::std::uint32_t const cur{local_got_ht[pos]};
-							if (cur == 0xFFFFFFFFu)
-							{
-								local_got_ht[pos] = static_cast<::std::uint32_t>(local_gots.size());
-								local_gots.push_back(local_got_entry{
-									obj.file_id, nr.r_sym, nr.r_addend, num_got_slots++, is_tie});
-								break;
-							}
-							auto const &lg{local_gots[cur]};
-							if (lg.file_id == obj.file_id && lg.sym_idx == nr.r_sym &&
-								lg.addend == nr.r_addend && lg.is_tls_ie == is_tie)
-							{
-								break;
-							}
-							pos = (pos + 1u) & local_got_ht_mask;
-						}
+						local_got_ht[pos] = static_cast<::std::uint32_t>(local_gots.size());
+						local_gots.push_back(local_got_entry{
+							obj.file_id, nr.r_sym, slot_addend, num_got_slots++, is_tie});
+						break;
 					}
-				});
+					auto const &lg{local_gots[cur]};
+					if (lg.file_id == obj.file_id && lg.sym_idx == nr.r_sym &&
+						lg.addend == slot_addend && lg.is_tls_ie == is_tie)
+					{
+						break;
+					}
+					pos = (pos + 1u) & local_got_ht_mask;
+				}
 			}
 		}
 	}
@@ -2820,26 +2859,17 @@ template <elf_machine_target Target>
 		::std::int64_t addend;
 		bool is_relative;
 	};
-	::fast_ld::core::fld_vec<pending_abs_dyn_rel> abs_dyn_rels{};
-	if ((is_dynamic_link || !plt_syms.empty()) &&
-		abs_dyn_relocs_upper_bound.load(::std::memory_order_relaxed) != 0u)
+	::fast_ld::core::fld_vec<::fast_ld::core::fld_vec<pending_abs_dyn_rel>> per_obj_abs{};
+	::std::size_t total_abs{};
+	if ((is_dynamic_link || !plt_syms.empty()) && has_abs_dyn)
 	{
-		::fast_ld::core::fld_vec<::fast_ld::core::fld_vec<pending_abs_dyn_rel>> per_obj_abs(objects.size());
+		per_obj_abs.resize(objects.size());
 		pool.parallel_for_index(objects.size(), [&](::std::size_t fi, ::std::size_t) noexcept {
 			auto const &obj{objects[fi]};
-			if (!obj.alive.load(::std::memory_order_relaxed))
-			{
-				return;
-			}
 			auto &local_out{per_obj_abs[fi]};
-			for (::std::size_t si{1u}; si < obj.sections.size(); ++si)
+			for (auto si : scan_results[fi].writable)
 			{
 				auto const &sec{obj.sections[si]};
-				if (!sec.alive.load(::std::memory_order_relaxed) ||
-					(sec.sh_flags & (SHF_ALLOC_V | SHF_WRITE_V)) != (SHF_ALLOC_V | SHF_WRITE_V))
-				{
-					continue;
-				}
 				for (auto const &nr : sec.relocs)
 				{
 					if (nr.r_type != Traits::r_abs_word || nr.r_sym >= obj.symbols.size())
@@ -2875,22 +2905,13 @@ template <elf_machine_target Target>
 				}
 			}
 		});
-		::std::size_t total_abs{};
 		for (auto const &v : per_obj_abs)
 		{
 			total_abs += v.size();
 		}
-		abs_dyn_rels.reserve(total_abs);
-		for (auto const &v : per_obj_abs)
-		{
-			for (auto const &item : v)
-			{
-				abs_dyn_rels.push_back(item);
-			}
-		}
 	}
 
-	::std::size_t num_dyn_relocs{abs_dyn_rels.size() + copy_syms.size()};
+	::std::size_t num_dyn_relocs{total_abs + copy_syms.size()};
 	if (is_pic_output)
 	{
 		for (auto const &lg : local_gots)
@@ -3063,21 +3084,14 @@ template <elf_machine_target Target>
 	::std::uint32_t total_live_fdes{};
 	::fast_ld::core::fld_vec<elf_input_section *> eh_input_secs{};
 	eh_input_secs.reserve(objects.size());
-	for (auto &obj : objects)
+	for (auto const &result : scan_results)
 	{
-		if (!obj.alive.load(::std::memory_order_relaxed))
+		for (auto *sec : result.eh)
 		{
-			continue;
-		}
-		for (auto &sec : obj.sections)
-		{
-			if (sec.alive.load(::std::memory_order_relaxed) && (sec.sh_flags & SHF_ALLOC_V) != 0u &&
-				(sec.is_eh_frame || sec.name == ".eh_frame"))
-			{
-				eh_input_secs.push_back(__builtin_addressof(sec));
-			}
+			eh_input_secs.push_back(sec);
 		}
 	}
+	scan_results.clear_destroy();
 	::fast_ld::core::fld_vec<::std::uint32_t> eh_fde_bases(eh_input_secs.size(), 0u);
 	if (!eh_input_secs.empty())
 	{
@@ -3476,8 +3490,8 @@ template <elf_machine_target Target>
 		}
 		if (merged)
 		{
-			// Keep the original RELA bytes mapped. Only sections referencing a
-			// pooled string need offset translation instead of the uniform LUT.
+			// Mark local symbols pointing into merged string sections and cache the common
+			// single-table symbol (`st_value == 0`) per object without rescanning all `.rela.*` bytes.
 			pool.parallel_for_index(objects.size(), [&](::std::size_t fi, ::std::size_t) noexcept {
 				auto &obj{objects[fi]};
 				if (!obj.alive.load(::std::memory_order_relaxed))
@@ -3485,30 +3499,27 @@ template <elf_machine_target Target>
 					return;
 				}
 				::std::uint32_t only_symbol{};
+				debug_string_map const *only_map{};
 				for (::std::size_t i{1u}; i < obj.first_global_sym && i < obj.symbols.size(); ++i)
 				{
 					auto &sym{obj.symbols[i]};
 					if (sym.st_shndx < obj.sections.size() && obj.sections[sym.st_shndx].merged_strings)
 					{
 						sym.merged_string = true;
-						only_symbol = only_symbol ? UINT32_MAX : static_cast<::std::uint32_t>(i);
-					}
-				}
-				if (only_symbol)
-				{
-					for (auto &sec : obj.sections)
-					{
-						for (auto const &r : sec.relocs)
+						if (only_symbol == 0u && sym.st_value == 0u)
 						{
-							if (only_symbol != UINT32_MAX ? r.r_sym == only_symbol :
-								(r.r_sym < obj.symbols.size() && obj.symbols[r.r_sym].merged_string))
-							{
-								sec.has_string_relocs = true;
-								break;
-							}
+							only_symbol = static_cast<::std::uint32_t>(i);
+							only_map = obj.sections[sym.st_shndx].merged_strings;
+						}
+						else
+						{
+							only_symbol = UINT32_MAX;
+							only_map = nullptr;
 						}
 					}
 				}
+				obj.only_merged_str_sym = only_symbol;
+				obj.only_merged_str_map = only_map;
 			});
 		}
 	}
@@ -4063,6 +4074,62 @@ template <elf_machine_target Target>
 					sec.out_vaddr = leader.out_vaddr;
 					sec.out_sec_idx = leader.out_sec_idx;
 					sec.out_sec_offset = leader.out_sec_offset;
+				}
+			}
+		});
+	}
+
+	// Index discarded local targets once per object. The writers can then
+	// substitute a tombstone without copying read-only relocation tables.
+	if (cfg.debug_tombstones && !cfg.strip_all && !cfg.strip_debug)
+	{
+		pool.parallel_for_index(objects.size(), [&](::std::size_t fi, ::std::size_t) noexcept {
+			auto &obj{objects[fi]};
+			if (!obj.alive.load(::std::memory_order_relaxed))
+			{
+				return;
+			}
+			::std::uint8_t *discarded{};
+			for (::std::size_t i{1u}; i < obj.first_global_sym && i < obj.symbols.size(); ++i)
+			{
+				auto const index{obj.symbols[i].st_shndx};
+				if (!index || index >= obj.sections.size() || index == SHN_ABS_V || index == SHN_COMMON_V)
+				{
+					continue;
+				}
+				auto const &target{obj.sections[index]};
+				if ((target.sh_flags & SHF_ALLOC_V) == 0u || target.out_sec_idx != UINT32_MAX)
+				{
+					continue;
+				}
+				if (!discarded)
+				{
+					discarded = arena.allocate_uninit_array<::std::uint8_t>(obj.symbols.size());
+					__builtin_memset(discarded, 0, obj.symbols.size());
+				}
+				discarded[i] = 1u;
+			}
+			if (!discarded)
+			{
+				return;
+			}
+			obj.discarded_debug_symbols = discarded;
+			for (auto &sec : obj.sections)
+			{
+				if (sec.relocs.empty() || (sec.sh_flags & SHF_ALLOC_V) != 0u)
+				{
+					continue;
+				}
+				// DWARF 2-4 reserves the all-ones start address for base
+				// selection in .debug_ranges and .debug_loc.
+				if (sec.name == ".debug_ranges" || sec.name == ".debug_loc")
+				{
+					sec.debug_tombstone = -2;
+				}
+				else if (sec.name == ".debug_info" || sec.name == ".debug_addr" ||
+						 sec.name == ".debug_rnglists" || sec.name == ".debug_loclists")
+				{
+					sec.debug_tombstone = -1;
 				}
 			}
 		});
@@ -4713,9 +4780,9 @@ template <elf_machine_target Target>
 		// Large outputs can fuse relocation and hashing even without sliding windows.
 		bool const use_fused_large_nonalloc{
 			use_out_of_core_stream ||
-			(cfg.fused_output && cfg.debug_compression == 0u && total_file_bytes >= (128ULL * 1024ULL * 1024ULL) &&
+			(cfg.fused_output && cfg.debug_compression == 0u && total_file_bytes >= (48ULL * 1024ULL * 1024ULL) &&
 			 stream_end > stream_beg &&
-			 (stream_end - stream_beg) >= (32ULL * 1024ULL * 1024ULL) &&
+			 (stream_end - stream_beg) >= (16ULL * 1024ULL * 1024ULL) &&
 			 total_file_bytes > stream_end)};
 		::std::optional<::fast_ld::core::out_of_core_stream_file> stream_out{};
 #else
@@ -4814,7 +4881,8 @@ template <elf_machine_target Target>
 				}
 				else if (act == reloc_action::got_rel || act == reloc_action::got_pcrelx || act == reloc_action::tls_ie)
 				{
-					::std::uint32_t const gidx{find_local_got_idx(obj.file_id, r_sym, r_addend, act == reloc_action::tls_ie)};
+					::std::uint32_t const gidx{find_local_got_idx(
+						obj.file_id, r_sym, local_got_addend(r_addend), act == reloc_action::tls_ie)};
 					if (gidx != 0xFFFFFFFFu)
 					{
 						env.got_slot_va = got_va + static_cast<::std::uint64_t>(gidx) * WordSz;
@@ -4925,6 +4993,15 @@ template <elf_machine_target Target>
 #endif
 			(elf_input_section const *isec, elf_object_file const &obj,
 									  normalized_reloc const &nr, ::std::byte *rel_loc, ::std::byte *sec_base_ptr) noexcept {
+			if (isec->debug_tombstone && nr.r_sym < obj.symbols.size() &&
+				obj.discarded_debug_symbols[nr.r_sym] && Traits::classify_reloc(nr.r_type) == reloc_action::abs_or_dyn)
+			{
+				// Symbol zero contributes zero. Ignore the original addend
+				// so it cannot wrap the marker back into live address space.
+				normalized_reloc const marker{nr.r_offset, nr.r_type, 0u, isec->debug_tombstone};
+				apply_general_reloc(isec, obj, marker, rel_loc, sec_base_ptr);
+				return;
+			}
 			if constexpr (Target == elf_machine_target::x86_64 || Target == elf_machine_target::arm64)
 			{
 				// DW_FORM_strp, DW_FORM_line_strp and DWARF 5 string-offset
@@ -4932,22 +5009,41 @@ template <elf_machine_target Target>
 				constexpr bool x86{Target == elf_machine_target::x86_64};
 				bool const abs32{nr.r_type == (x86 ? 10u : 258u)};
 				bool const abs64{nr.r_type == (x86 ? 1u : 257u)};
-				if (isec->has_string_relocs && (abs32 || abs64) && nr.r_sym < obj.symbols.size() &&
+				if (obj.only_merged_str_sym != 0u && (isec->sh_flags & SHF_ALLOC_V) == 0u &&
+					(abs32 || abs64) && nr.r_sym < obj.symbols.size() &&
 					nr.r_offset < isec->sh_size && isec->sh_size - nr.r_offset >= (abs32 ? 4u : 8u))
 				{
-					auto const &sym{obj.symbols[nr.r_sym]};
 					::std::uint64_t value{};
-					if (sym.merged_string)
+					if (obj.only_merged_str_sym != UINT32_MAX)
 					{
-						value = obj.sections[sym.st_shndx].merged_strings->translate(sym.st_value + nr.r_addend);
-					}
-					else if constexpr (x86)
-					{
-						value = obj.x86_64_reloc_lut[nr.r_sym].abs_va + nr.r_addend;
+						if (nr.r_sym == obj.only_merged_str_sym)
+						{
+							value = obj.only_merged_str_map->translate(static_cast<::std::uint64_t>(nr.r_addend));
+						}
+						else if constexpr (x86)
+						{
+							value = obj.x86_64_reloc_lut[nr.r_sym].abs_va + nr.r_addend;
+						}
+						else
+						{
+							value = obj.arm64_reloc_lut[nr.r_sym].abs_va + nr.r_addend;
+						}
 					}
 					else
 					{
-						value = obj.arm64_reloc_lut[nr.r_sym].abs_va + nr.r_addend;
+						auto const &sym{obj.symbols[nr.r_sym]};
+						if (sym.merged_string)
+						{
+							value = obj.sections[sym.st_shndx].merged_strings->translate(sym.st_value + nr.r_addend);
+						}
+						else if constexpr (x86)
+						{
+							value = obj.x86_64_reloc_lut[nr.r_sym].abs_va + nr.r_addend;
+						}
+						else
+						{
+							value = obj.arm64_reloc_lut[nr.r_sym].abs_va + nr.r_addend;
+						}
 					}
 					if (abs32)
 					{
@@ -4989,10 +5085,16 @@ template <elf_machine_target Target>
 			}
 		} stream_hash_bufs{};
 
-		// 5.2 Flatten ALL live input sections across all user output sections so all 16 threads
-		//     scatter-copy & patch `.text` / `.rodata` / `.data` / `.gcc_except_table` at 100% concurrency!
+		// 5.2 Schedule contiguous ranges directly from the layout. Avoid
+		// copying every input pointer and reading every offset serially.
 		bool const clear_gaps{mem_out && mem_out->reused_existing()};
-		::std::size_t total_write_isecs{};
+		struct write_range
+		{
+			output_section_desc const *section;
+			::std::size_t begin;
+		};
+		constexpr ::std::size_t write_grain{32u};
+		::fast_ld::core::fld_vec<write_range> write_ranges{};
 		for (auto const &osec : out_secs)
 		{
 			if (osec.size == 0u || osec.sh_type == SHT_NOBITS_V)
@@ -5009,45 +5111,28 @@ template <elf_machine_target Target>
 				{
 					pool.parallel_for_chunks(static_cast<::std::size_t>(osec.size),
 						[&](::std::size_t begin, ::std::size_t end, ::std::size_t) noexcept {
-							osec.string_runs.write(base + osec.file_offset + begin, begin, end);
+							osec.string_runs.write(base + osec.file_offset + begin, begin, end, string_check);
 						}, 256u * 1024u);
 				}
 				else if (osec.synth_data != nullptr)
 				{
 					__builtin_memcpy(base + osec.file_offset, osec.synth_data, static_cast<::std::size_t>(osec.size));
+					if (osec.name == ".debug_str" || osec.name == ".debug_line_str")
+					{
+						string_check.check(base + osec.file_offset, osec.synth_data, static_cast<::std::size_t>(osec.size));
+					}
 				}
 			}
 			else
 			{
-				total_write_isecs += osec.input_secs.size();
-			}
-		}
-
-		::fast_ld::core::fld_vec<elf_input_section const *> flat_write_isecs{};
-		flat_write_isecs.reserve(total_write_isecs);
-		for (auto const &osec : out_secs)
-		{
-			if (osec.size == 0u || osec.sh_type == SHT_NOBITS_V || osec.is_synthetic)
-			{
-				continue;
-			}
-			if (use_fused_large_nonalloc && (osec.sh_flags & SHF_ALLOC_V) == 0u)
-			{
-				continue;
-			}
-			::std::uint64_t cursor{};
-			for (elf_input_section const *isec : osec.input_secs)
-			{
-				if (clear_gaps && isec->out_sec_offset > cursor)
+				for (::std::size_t i{}; i < osec.input_secs.size(); i += write_grain)
 				{
-					__builtin_memset(base + osec.file_offset + cursor, 0, isec->out_sec_offset - cursor);
+					write_ranges.push_back({&osec, i});
 				}
-				cursor = isec->out_sec_offset + isec->sh_size;
-				flat_write_isecs.push_back(isec);
-			}
-			if (clear_gaps && cursor < osec.size)
-			{
-				__builtin_memset(base + osec.file_offset + cursor, 0, osec.size - cursor);
+				if (clear_gaps && osec.input_secs.empty())
+				{
+					__builtin_memset(base + osec.file_offset, 0, osec.size);
+				}
 			}
 		}
 
@@ -5166,14 +5251,273 @@ template <elf_machine_target Target>
 			});
 		}
 
+		// Hoisted-register + 2-stage MLP-prefetched interior DWARF relocation kernel for non-alloc
+		// sections referencing a single `.debug_str` / `.debug_line_str` table (`only_merged_str_sym != 0`).
+		// Overlaps BOTH `str_index[off >> 7]` (18 MiB) AND `str_pieces[idx]` (82 MiB) DRAM loads!
+		auto apply_dwarf_str_relocs_interior = [&](elf_input_section const *isec, elf_object_file const &obj,
+												   ::std::byte *sub_dst, ::std::uint64_t sub_off,
+												   ::std::uint64_t safe_lim,
+												   normalized_reloc const *int_beg, normalized_reloc const *int_end,
+												   auto &&fallback) noexcept {
+			auto const *const discarded{isec->debug_tombstone ? obj.discarded_debug_symbols : nullptr};
+			auto absolute_value = [&](auto const *lut, ::std::uint32_t sym, ::std::int64_t addend) noexcept {
+				if (discarded && discarded[sym]) [[unlikely]]
+				{
+					return static_cast<::std::uint64_t>(isec->debug_tombstone);
+				}
+				return lut[sym].abs_va + static_cast<::std::uint64_t>(addend);
+			};
+			if constexpr (Target == elf_machine_target::x86_64)
+			{
+				::std::uint32_t const str_sym{obj.only_merged_str_sym};
+				auto const *const str_map{obj.only_merged_str_map};
+				auto const *const str_pieces{str_map->pieces};
+				auto const *const str_index{str_map->index};
+				::std::uint32_t const str_limit{str_pieces[str_map->count].input};
+				auto const *const lut{obj.x86_64_reloc_lut.data()};
+				::std::size_t const lut_sz{obj.x86_64_reloc_lut.size()};
+				::std::size_t const total_n{static_cast<::std::size_t>(int_end - int_beg)};
+
+				// 2-stage 16-wide batched MLP pipeline:
+				//   Stage 1: prefetch `str_index[off >> 7]` for next 16 relocs (while resolving current 16)
+				//   Stage 2: read `idx = str_index[off >> 7]` and prefetch `str_pieces + idx` for current 16
+				//   Stage 3: translate + write with BOTH `str_index` and `str_pieces` hot in L1D!
+				constexpr ::std::size_t B{16u};
+				::std::uint32_t cached_idx[B];
+				::std::size_t pos{};
+				for (; pos + B <= total_n; pos += B)
+				{
+					auto const *const blk{int_beg + pos};
+#if defined(__GNUC__) || defined(__clang__)
+					if (pos + 2u * B <= total_n)
+					{
+						auto const *const nxt{int_beg + pos + B};
+						for (::std::size_t j{}; j != B; ++j)
+						{
+							if (nxt[j].r_sym == str_sym)
+							{
+								::std::uint64_t const off{static_cast<::std::uint64_t>(nxt[j].r_addend)};
+								if (off < str_limit) [[likely]]
+								{
+									__builtin_prefetch(str_index + (off >> 7u), 0, 1);
+								}
+							}
+						}
+					}
+#endif
+					for (::std::size_t j{}; j != B; ++j)
+					{
+						if (blk[j].r_sym == str_sym)
+						{
+							::std::uint64_t const off{static_cast<::std::uint64_t>(blk[j].r_addend)};
+							if (off < str_limit) [[likely]]
+							{
+								::std::uint32_t const idx{str_index[off >> 7u]};
+								cached_idx[j] = idx;
+#if defined(__GNUC__) || defined(__clang__)
+								__builtin_prefetch(str_pieces + idx, 0, 1);
+#endif
+								continue;
+							}
+						}
+						cached_idx[j] = UINT32_MAX;
+					}
+					for (::std::size_t j{}; j != B; ++j)
+					{
+						auto const &r{blk[j]};
+						if (r.r_offset > safe_lim) [[unlikely]]
+						{
+							fallback(r);
+							continue;
+						}
+						::std::uint32_t const rtype{r.r_type};
+						::std::uint32_t const rsym{r.r_sym};
+						::std::byte *const dst{sub_dst + (r.r_offset - sub_off)};
+						if (rtype == 10u) [[likely]]
+						{
+							::std::uint64_t val;
+							if (rsym == str_sym)
+							{
+								::std::uint64_t const off{static_cast<::std::uint64_t>(r.r_addend)};
+								::std::uint32_t idx{cached_idx[j]};
+								if (idx != UINT32_MAX) [[likely]]
+								{
+									while (str_pieces[idx + 1u].input <= off)
+									{
+										++idx;
+									}
+									val = str_pieces[idx].output + (off - str_pieces[idx].input);
+								}
+								else
+								{
+									val = str_map->translate(off);
+								}
+							}
+							else if (rsym < lut_sz) [[likely]]
+							{
+								val = absolute_value(lut, rsym, r.r_addend);
+							}
+							else
+							{
+								fallback(r);
+								continue;
+							}
+							::fast_ld::core::write_le(dst, static_cast<::std::uint32_t>(val));
+						}
+						else if (rtype == 1u)
+						{
+							if (rsym != str_sym && rsym < lut_sz) [[likely]]
+							{
+								::fast_ld::core::write_le(dst, absolute_value(lut, rsym, r.r_addend));
+							}
+							else
+							{
+								fallback(r);
+							}
+						}
+						else
+						{
+							fallback(r);
+						}
+					}
+				}
+				for (auto const *rp{int_beg + pos}; rp != int_end; ++rp)
+				{
+					if (rp->r_offset > safe_lim) [[unlikely]]
+					{
+						fallback(*rp);
+						continue;
+					}
+					::std::uint32_t const rtype{rp->r_type};
+					::std::uint32_t const rsym{rp->r_sym};
+					::std::byte *const dst{sub_dst + (rp->r_offset - sub_off)};
+					if (rtype == 10u) [[likely]]
+					{
+						::std::uint64_t val;
+						if (rsym == str_sym)
+						{
+							val = str_map->translate(static_cast<::std::uint64_t>(rp->r_addend));
+						}
+						else if (rsym < lut_sz) [[likely]]
+						{
+							val = absolute_value(lut, rsym, rp->r_addend);
+						}
+						else
+						{
+							fallback(*rp);
+							continue;
+						}
+						::fast_ld::core::write_le(dst, static_cast<::std::uint32_t>(val));
+					}
+					else if (rtype == 1u)
+					{
+						if (rsym != str_sym && rsym < lut_sz) [[likely]]
+						{
+							::fast_ld::core::write_le(dst, absolute_value(lut, rsym, rp->r_addend));
+						}
+						else
+						{
+							fallback(*rp);
+						}
+					}
+					else
+					{
+						fallback(*rp);
+					}
+				}
+				return;
+			}
+			else if constexpr (Target == elf_machine_target::arm64)
+			{
+				::std::uint32_t const str_sym{obj.only_merged_str_sym};
+				auto const *const str_map{obj.only_merged_str_map};
+				auto const *const lut{obj.arm64_reloc_lut.data()};
+				::std::size_t const lut_sz{obj.arm64_reloc_lut.size()};
+				for (auto const *rp{int_beg}; rp != int_end; ++rp)
+				{
+					if (rp->r_offset > safe_lim) [[unlikely]]
+					{
+						fallback(*rp);
+						continue;
+					}
+					::std::uint32_t const rtype{rp->r_type};
+					::std::uint32_t const rsym{rp->r_sym};
+					::std::byte *const dst{sub_dst + (rp->r_offset - sub_off)};
+					if (rtype == 258u) [[likely]]
+					{
+						::std::uint64_t val;
+						if (rsym == str_sym)
+						{
+							val = str_map->translate(static_cast<::std::uint64_t>(rp->r_addend));
+						}
+						else if (rsym < lut_sz) [[likely]]
+						{
+							val = absolute_value(lut, rsym, rp->r_addend);
+						}
+						else
+						{
+							fallback(*rp);
+							continue;
+						}
+						::fast_ld::core::write_le(dst, static_cast<::std::uint32_t>(val));
+					}
+					else if (rtype == 257u)
+					{
+						if (rsym != str_sym && rsym < lut_sz) [[likely]]
+						{
+							::fast_ld::core::write_le(dst, absolute_value(lut, rsym, rp->r_addend));
+						}
+						else
+						{
+							fallback(*rp);
+						}
+					}
+					else
+					{
+						fallback(*rp);
+					}
+				}
+				return;
+			}
+			(void)isec;
+			(void)obj;
+			(void)sub_dst;
+			(void)sub_off;
+			(void)safe_lim;
+			for (auto const *rp{int_beg}; rp != int_end; ++rp)
+			{
+				fallback(*rp);
+			}
+		};
+
 		auto relocate_whole_section = [&](elf_input_section const *isec, ::std::byte *sec_dst) noexcept {
 			if (isec->relocs.empty())
 			{
 				return;
 			}
 			elf_object_file const &obj{objects[isec->file_id]};
-			if (isec->has_string_relocs)
+			bool const may_have_str{obj.only_merged_str_sym != 0u &&
+				((isec->sh_flags & SHF_ALLOC_V) == 0u || isec->has_string_relocs)};
+			if (may_have_str || isec->debug_tombstone)
 			{
+				if constexpr (Target == elf_machine_target::x86_64 || Target == elf_machine_target::arm64)
+				{
+					if (may_have_str && obj.only_merged_str_sym != UINT32_MAX && isec->sh_size >= 8u &&
+						(isec->sh_flags & SHF_ALLOC_V) == 0u)
+					{
+						::std::uint64_t const safe_lim{isec->sh_size - 8u};
+						auto const *const rel_beg{isec->relocs.data()};
+						auto const *const rel_end{rel_beg + isec->relocs.size()};
+						auto fallback_whole = [&](normalized_reloc const &nr) noexcept {
+							if (nr.r_offset < isec->sh_size)
+							{
+								apply_reloc_at_loc(isec, obj, nr, sec_dst + nr.r_offset, sec_dst);
+							}
+						};
+						apply_dwarf_str_relocs_interior(isec, obj, sec_dst, 0ULL, safe_lim, rel_beg, rel_end, fallback_whole);
+						return;
+					}
+				}
 				for (auto const &nr : isec->relocs)
 				{
 					if (nr.r_offset < isec->sh_size)
@@ -5231,16 +5575,39 @@ template <elf_machine_target Target>
 			}
 		};
 
-		pool.parallel_for_index(flat_write_isecs.size(), [&](::std::size_t wi, ::std::size_t) noexcept {
-			elf_input_section const *isec{flat_write_isecs[wi]};
-			output_section_desc const &osec{out_secs[isec->out_sec_idx]};
-			::std::byte *sec_dst{base + osec.file_offset + isec->out_sec_offset};
-			if (isec->data != nullptr && isec->sh_size != 0u)
+		pool.parallel_for_index(write_ranges.size(), [&](::std::size_t wi, ::std::size_t) noexcept {
+			auto const [section, begin]{write_ranges[wi]};
+			auto const &inputs{section->input_secs};
+			auto *const dst{base + section->file_offset};
+			::std::size_t const end{::std::min(begin + write_grain, inputs.size())};
+			// Each input owns its leading gap. At a range boundary read only
+			// the previous input's immutable layout, never its output bytes.
+			::std::uint64_t cursor{};
+			if (clear_gaps && begin)
 			{
-				__builtin_memcpy(sec_dst, isec->data, static_cast<::std::size_t>(isec->sh_size));
+				auto const *prev{inputs[begin - 1u]};
+				cursor = prev->out_sec_offset + prev->sh_size;
 			}
-			relocate_whole_section(isec, sec_dst);
-		}, 32u);
+			for (::std::size_t i{begin}; i != end; ++i)
+			{
+				auto const *isec{inputs[i]};
+				auto *const sec_dst{dst + isec->out_sec_offset};
+				if (clear_gaps && isec->out_sec_offset > cursor)
+				{
+					__builtin_memset(dst + cursor, 0, isec->out_sec_offset - cursor);
+				}
+				if (isec->data != nullptr && isec->sh_size != 0u)
+				{
+					__builtin_memcpy(sec_dst, isec->data, static_cast<::std::size_t>(isec->sh_size));
+				}
+				relocate_whole_section(isec, sec_dst);
+				cursor = isec->out_sec_offset + isec->sh_size;
+			}
+			if (clear_gaps && end == inputs.size() && cursor < section->size)
+			{
+				__builtin_memset(dst + cursor, 0, section->size - cursor);
+			}
+		});
 
 #if !defined(_WIN32)
 		// Copy, relocate and hash non-allocated sections while each tile is hot.
@@ -5253,6 +5620,7 @@ template <elf_machine_target Target>
 				elf_input_section const *isec{};
 				::std::byte const *synth_ptr{};
 				bool relocs_sorted{true};
+				bool staged_strings{};
 				debug_string_runs const *strings{};
 			};
 
@@ -5288,6 +5656,7 @@ template <elf_machine_target Target>
 						prev_end = osec.file_offset + osec.size;
 						nonalloc_entries.push_back(nonalloc_stream_entry{
 							osec.file_offset, osec.file_offset + osec.size, nullptr, osec.synth_data, true,
+							osec.name == ".debug_str" || osec.name == ".debug_line_str",
 							osec.string_runs.spans.empty() ? nullptr : &osec.string_runs});
 					}
 					continue;
@@ -5320,25 +5689,44 @@ template <elf_machine_target Target>
 				cfg.build_id == ::fast_ld::core::build_id_kind::fast ||
 				cfg.build_id == ::fast_ld::core::build_id_kind::blake3 ||
 				cfg.build_id == ::fast_ld::core::build_id_kind::uuid};
-			// Each tile covers exactly one hash subtree or shard. Both divide
-			// stream_align, so no tile straddles a sliding-window boundary.
-			::std::size_t const tile_bytes{is_blake3_hash ? 256u * 1024u : 1024u * 1024u};
+			// Render and BLAKE3-hash in 256 KiB L2-resident sub-tiles (even on E-cores!) while scheduling
+			// in 1 MiB tasks (= 4 sub-tiles) to cut pool dispatch overhead by 4x.
+			::std::size_t const hash_tile_bytes{is_blake3_hash ? 256u * 1024u : 1024u * 1024u};
+			::std::size_t const sched_tile_bytes{1024u * 1024u};
 			pool.parallel_for_index(nonalloc_entries.size(), [&](::std::size_t ni, ::std::size_t) noexcept {
 				auto &ent{nonalloc_entries[ni]};
 				// Only split sections use binary search on relocation offsets.
 				if (ent.isec == nullptr || ent.isec->relocs.size() < 2u ||
-					ent.file_beg / tile_bytes == (ent.file_end - 1u) / tile_bytes)
+					ent.file_beg / hash_tile_bytes == (ent.file_end - 1u) / hash_tile_bytes)
 				{
 					return;
 				}
-				auto const &rels{ent.isec->relocs};
-				for (::std::size_t ri{1u}; ri != rels.size(); ++ri)
+				auto const *const rp{ent.isec->relocs.data()};
+				::std::size_t const rn{ent.isec->relocs.size()};
+				::std::size_t ri{1u};
+				::std::uint64_t prev{rp[0].r_offset};
+				for (; ri + 4u <= rn; ri += 4u)
 				{
-					if (rels[ri].r_offset < rels[ri - 1u].r_offset)
+					::std::uint64_t const a{rp[ri].r_offset};
+					::std::uint64_t const b{rp[ri + 1u].r_offset};
+					::std::uint64_t const c{rp[ri + 2u].r_offset};
+					::std::uint64_t const d{rp[ri + 3u].r_offset};
+					if ((a < prev) | (b < a) | (c < b) | (d < c)) [[unlikely]]
 					{
 						ent.relocs_sorted = false;
-						break;
+						return;
 					}
+					prev = d;
+				}
+				for (; ri < rn; ++ri)
+				{
+					::std::uint64_t const cur{rp[ri].r_offset};
+					if (cur < prev) [[unlikely]]
+					{
+						ent.relocs_sorted = false;
+						return;
+					}
+					prev = cur;
 				}
 			});
 
@@ -5398,7 +5786,7 @@ template <elf_machine_target Target>
 					if (it->strings != nullptr)
 					{
 						it->strings->write(win_mid + (copy_fbeg - win_beg),
-							copy_fbeg - sec_fbeg, copy_fend - sec_fbeg);
+							copy_fbeg - sec_fbeg, copy_fend - sec_fbeg, string_check);
 						filled_upto = copy_fend;
 						continue;
 					}
@@ -5410,6 +5798,11 @@ template <elf_machine_target Target>
 								win_mid + static_cast<::std::size_t>(copy_fbeg - win_beg),
 								it->synth_ptr + static_cast<::std::size_t>(copy_fbeg - sec_fbeg),
 								static_cast<::std::size_t>(copy_fend - copy_fbeg));
+							if (it->staged_strings)
+							{
+								string_check.check(win_mid + (copy_fbeg - win_beg), it->synth_ptr + (copy_fbeg - sec_fbeg),
+									static_cast<::std::size_t>(copy_fend - copy_fbeg));
+							}
 							filled_upto = copy_fend;
 						}
 						continue;
@@ -5510,7 +5903,7 @@ template <elf_machine_target Target>
 									apply_window_reloc(*rit);
 									++rit;
 								}
-								if (sub_size > 16ULL && !isec->has_string_relocs)
+								if (sub_size > 16ULL)
 								{
 									::std::uint64_t const safe_end{sub_off + (sub_size - 16ULL)};
 									auto const int_beg{rit};
@@ -5522,33 +5915,47 @@ template <elf_machine_target Target>
 									::std::size_t const int_cnt{static_cast<::std::size_t>(int_end - int_beg)};
 									if (int_cnt != 0u)
 									{
-										if constexpr (Target == elf_machine_target::x86_64)
+										if (obj.only_merged_str_sym != 0u || isec->debug_tombstone)
 										{
-											::fast_ld::core::simd_reloc::apply_elf_x86_64_relocs_dwl_simd(
-												sub_dst,
-												sub_size,
-												isec->out_vaddr + sub_off,
-												sub_off,
-												__builtin_addressof(*int_beg),
-												int_cnt,
-												obj.x86_64_reloc_lut.data(),
-												obj.x86_64_reloc_lut.size(),
-												apply_window_reloc, cfg.simd_relocs);
+											if (obj.only_merged_str_sym != 0u && obj.only_merged_str_sym != UINT32_MAX)
+											{
+												apply_dwarf_str_relocs_interior(
+													isec, obj, sub_dst, sub_off, safe_end,
+													int_beg, int_end,
+													apply_window_reloc);
+												rit = int_end;
+											}
 										}
 										else
 										{
-											::fast_ld::core::simd_reloc::apply_elf_arm64_relocs_dwl_simd(
-												sub_dst,
-												sub_size,
-												isec->out_vaddr + sub_off,
-												sub_off,
-												__builtin_addressof(*int_beg),
-												int_cnt,
-												obj.arm64_reloc_lut.data(),
-												obj.arm64_reloc_lut.size(),
-												apply_window_reloc, cfg.simd_relocs);
+											if constexpr (Target == elf_machine_target::x86_64)
+											{
+												::fast_ld::core::simd_reloc::apply_elf_x86_64_relocs_dwl_simd(
+													sub_dst,
+													sub_size,
+													isec->out_vaddr + sub_off,
+													sub_off,
+													__builtin_addressof(*int_beg),
+													int_cnt,
+													obj.x86_64_reloc_lut.data(),
+													obj.x86_64_reloc_lut.size(),
+													apply_window_reloc, cfg.simd_relocs);
+											}
+											else
+											{
+												::fast_ld::core::simd_reloc::apply_elf_arm64_relocs_dwl_simd(
+													sub_dst,
+													sub_size,
+													isec->out_vaddr + sub_off,
+													sub_off,
+													__builtin_addressof(*int_beg),
+													int_cnt,
+													obj.arm64_reloc_lut.data(),
+													obj.arm64_reloc_lut.size(),
+													apply_window_reloc, cfg.simd_relocs);
+											}
+											rit = int_end;
 										}
-										rit = int_end;
 									}
 								}
 							}
@@ -5681,77 +6088,75 @@ template <elf_machine_target Target>
 					return false;
 				}
 
-				::std::size_t const tiles_in_win{static_cast<::std::size_t>((wlen + tile_bytes - 1ULL) / tile_bytes)};
+				::std::size_t const tiles_in_win{static_cast<::std::size_t>((wlen + sched_tile_bytes - 1ULL) / sched_tile_bytes)};
 				pool.parallel_for_index(tiles_in_win, [&](::std::size_t ti, ::std::size_t) noexcept {
-					::std::uint64_t const tbeg{wbeg + static_cast<::std::uint64_t>(ti) * tile_bytes};
-					::std::uint64_t const tend{(tbeg + tile_bytes < wend) ? (tbeg + tile_bytes) : wend};
-					::std::size_t const tlen{static_cast<::std::size_t>(tend - tbeg)};
-					::std::byte *tmid{wptr + static_cast<::std::size_t>(tbeg - wbeg)};
+					::std::uint64_t const tbeg{wbeg + static_cast<::std::uint64_t>(ti) * sched_tile_bytes};
+					::std::uint64_t const tend{(tbeg + sched_tile_bytes < wend) ? (tbeg + sched_tile_bytes) : wend};
 
-					render_nonalloc_window(tbeg, tend, tmid, out_of_core_evict);
+					// Render and hash 256 KiB L2-resident sub-tiles while every byte stays hot in L2 cache!
+					for (::std::uint64_t sbeg{tbeg}; sbeg < tend; sbeg += hash_tile_bytes)
+					{
+						::std::uint64_t const send{(sbeg + hash_tile_bytes < tend) ? (sbeg + hash_tile_bytes) : tend};
+						::std::size_t const slen{static_cast<::std::size_t>(send - sbeg)};
+						::std::byte *smid{wptr + static_cast<::std::size_t>(sbeg - wbeg)};
+
+						render_nonalloc_window(sbeg, send, smid, out_of_core_evict);
 
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 #endif
-					if (want_stream_hash)
-					{
-						if (is_blake3_hash)
+						if (want_stream_hash)
 						{
-							constexpr ::std::size_t sub_sz{256u * 1024u};
-							::fast_io::blake3_context bctx{};
-							::std::size_t const sub_base{static_cast<::std::size_t>(tbeg / sub_sz)};
-							::std::size_t const sub_cnt{tlen / sub_sz};
-							for (::std::size_t si{}; si != sub_cnt; ++si)
+							if (is_blake3_hash)
 							{
-								::std::size_t const gidx{sub_base + si};
-								stream_hash_bufs.blake3_cvs[gidx] =
-									bctx.compute_256chunk_subtree_cv(tmid + si * sub_sz, gidx * 256ULL);
+								constexpr ::std::size_t sub_sz{256u * 1024u};
+								if (slen == sub_sz)
+								{
+									::fast_io::blake3_context bctx{};
+									::std::size_t const gidx{static_cast<::std::size_t>(sbeg / sub_sz)};
+									stream_hash_bufs.blake3_cvs[gidx] =
+										bctx.compute_256chunk_subtree_cv(smid, gidx * 256ULL);
+								}
+							}
+							else if (cfg.build_id == ::fast_ld::core::build_id_kind::sha256)
+							{
+								constexpr ::std::size_t sh_sz{1024u * 1024u};
+								if (slen == sh_sz)
+								{
+									::fast_io::sha256_context c{};
+									c.update(smid, smid + sh_sz);
+									c.do_final();
+									c.digest_to_byte_ptr(stream_hash_bufs.sha_leaves + static_cast<::std::size_t>(sbeg / sh_sz) * 32u);
+								}
+							}
+							else if (cfg.build_id == ::fast_ld::core::build_id_kind::sha1)
+							{
+								constexpr ::std::size_t sh_sz{1024u * 1024u};
+								if (slen == sh_sz)
+								{
+									::fast_io::sha1_context c{};
+									c.update(smid, smid + sh_sz);
+									c.do_final();
+									c.digest_to_byte_ptr(stream_hash_bufs.sha_leaves + static_cast<::std::size_t>(sbeg / sh_sz) * 20u);
+								}
+							}
+							else if (cfg.build_id == ::fast_ld::core::build_id_kind::md5)
+							{
+								constexpr ::std::size_t sh_sz{1024u * 1024u};
+								if (slen == sh_sz)
+								{
+									::fast_io::md5_context c{};
+									c.update(smid, smid + sh_sz);
+									c.do_final();
+									c.digest_to_byte_ptr(stream_hash_bufs.sha_leaves + static_cast<::std::size_t>(sbeg / sh_sz) * 16u);
+								}
 							}
 						}
-						else if (cfg.build_id == ::fast_ld::core::build_id_kind::sha256)
-						{
-							constexpr ::std::size_t sh_sz{1024u * 1024u};
-							::std::size_t const sh_base{static_cast<::std::size_t>(tbeg / sh_sz)};
-							::std::size_t const sh_cnt{tlen / sh_sz};
-							for (::std::size_t si{}; si != sh_cnt; ++si)
-							{
-								::fast_io::sha256_context c{};
-								c.update(tmid + si * sh_sz, tmid + (si + 1u) * sh_sz);
-								c.do_final();
-								c.digest_to_byte_ptr(stream_hash_bufs.sha_leaves + (sh_base + si) * 32u);
-							}
-						}
-						else if (cfg.build_id == ::fast_ld::core::build_id_kind::sha1)
-						{
-							constexpr ::std::size_t sh_sz{1024u * 1024u};
-							::std::size_t const sh_base{static_cast<::std::size_t>(tbeg / sh_sz)};
-							::std::size_t const sh_cnt{tlen / sh_sz};
-							for (::std::size_t si{}; si != sh_cnt; ++si)
-							{
-								::fast_io::sha1_context c{};
-								c.update(tmid + si * sh_sz, tmid + (si + 1u) * sh_sz);
-								c.do_final();
-								c.digest_to_byte_ptr(stream_hash_bufs.sha_leaves + (sh_base + si) * 20u);
-							}
-						}
-						else if (cfg.build_id == ::fast_ld::core::build_id_kind::md5)
-						{
-							constexpr ::std::size_t sh_sz{1024u * 1024u};
-							::std::size_t const sh_base{static_cast<::std::size_t>(tbeg / sh_sz)};
-							::std::size_t const sh_cnt{tlen / sh_sz};
-							for (::std::size_t si{}; si != sh_cnt; ++si)
-							{
-								::fast_io::md5_context c{};
-								c.update(tmid + si * sh_sz, tmid + (si + 1u) * sh_sz);
-								c.do_final();
-								c.digest_to_byte_ptr(stream_hash_bufs.sha_leaves + (sh_base + si) * 16u);
-							}
-						}
-					}
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
+					}
 				},
 										1u);
 
@@ -5914,27 +6319,30 @@ template <elf_machine_target Target>
 			};
 
 			// 1) All `R_*_RELATIVE` relocations first!
-			for (auto const &ar : abs_dyn_rels)
+			for (auto const &rels : per_obj_abs)
 			{
-				if (!ar.is_relative)
+				for (auto const &ar : rels)
 				{
-					continue;
+					if (!ar.is_relative)
+					{
+						continue;
+					}
+					auto const &obj{objects[ar.file_id]};
+					auto const &sec{obj.sections[ar.sec_idx]};
+					auto const &ls{obj.symbols[ar.r_sym]};
+					::std::uint64_t sva{};
+					if (ls.st_bind == STB_LOCAL_V)
+					{
+						sva = obj.sections[ls.st_shndx].out_vaddr + ls.st_value;
+					}
+					else if (auto const *gslot{get_global_slot(ls)}; gslot != nullptr)
+					{
+						sva = gslot->payload.value;
+					}
+					emit_dyn_rel(sec.out_vaddr + ar.r_offset, 0u, Traits::r_relative,
+								 static_cast<::std::int64_t>(sva) + ar.addend);
+					++relative_reloc_count;
 				}
-				auto const &obj{objects[ar.file_id]};
-				auto const &sec{obj.sections[ar.sec_idx]};
-				auto const &ls{obj.symbols[ar.r_sym]};
-				::std::uint64_t sva{};
-				if (ls.st_bind == STB_LOCAL_V)
-				{
-					sva = obj.sections[ls.st_shndx].out_vaddr + ls.st_value;
-				}
-				else if (auto const *gslot{get_global_slot(ls)}; gslot != nullptr)
-				{
-					sva = gslot->payload.value;
-				}
-				emit_dyn_rel(sec.out_vaddr + ar.r_offset, 0u, Traits::r_relative,
-							 static_cast<::std::int64_t>(sva) + ar.addend);
-				++relative_reloc_count;
 			}
 			if (is_pic_output)
 			{
@@ -5963,17 +6371,20 @@ template <elf_machine_target Target>
 			}
 
 			// 2) Symbol-bearing dynamic relocations (`GLOB_DAT`, `ABS`, `COPY`, `TPOFF`, `DTPMOD`, `DTPOFF`)
-			for (auto const &ar : abs_dyn_rels)
+			for (auto const &rels : per_obj_abs)
 			{
-				if (ar.is_relative)
+				for (auto const &ar : rels)
 				{
-					continue;
+					if (ar.is_relative)
+					{
+						continue;
+					}
+					auto const &obj{objects[ar.file_id]};
+					auto const &sec{obj.sections[ar.sec_idx]};
+					auto const *gslot{get_global_slot(obj.symbols[ar.r_sym])};
+					::std::uint32_t const dsym{gslot != nullptr ? gslot->payload.dynsym_idx : 0u};
+					emit_dyn_rel(sec.out_vaddr + ar.r_offset, dsym, Traits::r_abs_word, ar.addend);
 				}
-				auto const &obj{objects[ar.file_id]};
-				auto const &sec{obj.sections[ar.sec_idx]};
-				auto const *gslot{get_global_slot(obj.symbols[ar.r_sym])};
-				::std::uint32_t const dsym{gslot != nullptr ? gslot->payload.dynsym_idx : 0u};
-				emit_dyn_rel(sec.out_vaddr + ar.r_offset, dsym, Traits::r_abs_word, ar.addend);
 			}
 			for (elf_sym_slot_t *s : got_syms)
 			{
@@ -6528,6 +6939,12 @@ template <elf_machine_target Target>
 		__builtin_memcpy(tail_ptr_at(shstrtab_off), shstrtab.bytes(), shstrtab.size());
 		__builtin_memcpy(tail_ptr_at(shdr_table_off), shdrs.data(), static_cast<::std::size_t>(total_shdrs) * sizeof(Shdr));
 
+		if (string_check.failed.load(::std::memory_order_relaxed))
+		{
+			diag.code = errc::io_failure;
+			diag.message = ::fast_io::concat_fast_io("fast_ld: merged DWARF string copy mismatch writing ", cfg.output_path);
+			return false;
+		}
 		auto final_size{static_cast<::std::size_t>(total_file_bytes)};
 		if (cfg.debug_compression && !compress_debug_sections<Is64, IsBE>(
 				pool, cfg.debug_compression, cfg.compression_level, cfg.parallel_compression,
@@ -6602,24 +7019,20 @@ template <elf_machine_target Target>
 			auto us_of = [](::std::uint64_t a, ::std::uint64_t b) noexcept -> ::std::uint64_t {
 				return b > a ? ((b - a) / 1000ULL) : 0ULL;
 			};
-			::fast_io::io::println(::fast_io::out(),
-				"fast_ld --perf (wall-clock us):\n  worker threads       : ", pool.thread_count(), "\n",
-				"  fused / streaming    : ", use_fused_large_nonalloc, " / ", use_out_of_core_stream, "\n",
-				"  merged / direct bytes: ", merged_string_bytes, " / ", direct_string_bytes, "\n",
-				"  SIMD string bytes    : ", simd_string_bytes, "\n",
-				"  string pipeline      : ", pipelined, "\n",
-				"  open_and_mmap_inputs : ",
-				us_of(cfg.perf_start_ns, cfg.perf_open_done_ns), " us\n"
-																 "  parse_and_resolve    : ",
-				us_of(t_phase1_beg, t_resolve_done), " us\n"
-													 "  gc_and_icf           : ",
-				us_of(t_resolve_done, t_gc_icf_done), " us\n"
-													  "  reloc_scan_and_layout: ",
-				us_of(t_gc_icf_done, t_layout_done), " us\n"
-													 "  parallel_write_commit: ",
-				us_of(t_layout_done, t_end), " us\n"
-											 "  total                : ",
-				us_of(cfg.perf_start_ns, t_end), " us");
+			// Keep the argument packs small. Instantiating a single variadic
+			// print for the full report exhausts GCC's memory on large targets.
+			auto out{::fast_io::out()};
+			::fast_io::io::println(out, "fast_ld --perf (wall-clock us):\n  worker threads       : ", pool.thread_count());
+			::fast_io::io::println(out, "  fused / streaming    : ", use_fused_large_nonalloc, " / ", use_out_of_core_stream);
+			::fast_io::io::println(out, "  merged / direct bytes: ", merged_string_bytes, " / ", direct_string_bytes);
+			::fast_io::io::println(out, "  SIMD string bytes    : ", simd_string_bytes);
+			::fast_io::io::println(out, "  string pipeline      : ", pipelined);
+			::fast_io::io::println(out, "  open_and_mmap_inputs : ", us_of(cfg.perf_start_ns, cfg.perf_open_done_ns), " us");
+			::fast_io::io::println(out, "  parse_and_resolve    : ", us_of(t_phase1_beg, t_resolve_done), " us");
+			::fast_io::io::println(out, "  gc_and_icf           : ", us_of(t_resolve_done, t_gc_icf_done), " us");
+			::fast_io::io::println(out, "  reloc_scan_and_layout: ", us_of(t_gc_icf_done, t_layout_done), " us");
+			::fast_io::io::println(out, "  parallel_write_commit: ", us_of(t_layout_done, t_end), " us");
+			::fast_io::io::println(out, "  total                : ", us_of(cfg.perf_start_ns, t_end), " us");
 		}
 		::fast_ld::core::maybe_cli_fast_exit_ok();
 		(void)owned_files;

@@ -210,6 +210,8 @@ errc link_elf_invocation(
 			"  --[no-]direct-debug-strings (default on for large merged string tables)\n"
 			"  --[no-]simd-debug-strings   (default on for supported SIMD targets)\n"
 			"  --[no-]pipeline-debug-strings (overlap string merging with layout)\n"
+			"  --[no-]debug-tombstones (mark discarded DWARF addresses, default on)\n"
+			"  --[no-]verify-debug-strings (check merged string copies, default on)\n"
 			"  --[no-]lazy-dso  --[no-]mmap-relocs  --[no-]simd-relocs  --[no-]reuse-output\n"
 			"  --[no-]fused-output  --[no-]stream-output  (default on, automatic thresholds)\n"
 			"  --stream-threshold-mb=N  --no-undefined  -z defs  -z undefs\n"

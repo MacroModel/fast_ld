@@ -86,6 +86,84 @@ table:
             hashes.add(hashlib.sha256(Path("app").read_bytes()).digest())
         self.assertEqual(len(hashes), 1)
 
+    def test_local_got_and_dynamic_reloc_order(self):
+        # Both inputs reuse the same local symbol names and indices. Each
+        # pair of GOT references must share a slot only within its own file.
+        for tag, value in (("a", 17), ("b", 25)):
+            compile_source(tag + ".S", f"""
+.text
+.globl get_{tag}
+get_{tag}:
+    mov value@GOTPCREL(%rip), %rax
+    mov value@GOTPCREL(%rip), %rdx
+    cmp %rax, %rdx
+    jne bad
+    cmp ptr(%rip), %rax
+    jne bad
+    mov (%rax), %eax
+    ret
+bad:
+    xor %eax, %eax
+    ret
+.data
+.p2align 3
+ptr: .quad value
+value: .long {value}
+.section .note.GNU-stack,"",@progbits
+""", "-Wa,-mrelax-relocations=no")
+        compile_source("main.c", "int get_a(void), get_b(void);"
+                       "int main(void){return get_a()!=17 || get_b()!=25;}")
+        hashes = set()
+        for threads in (1, 8):
+            for policy in ("--mmap-relocs", "--no-mmap-relocs"):
+                run(CC, "--ld-path=" + FLD, "-pie", "main.o", "b.o", "a.o",
+                    f"-Wl,--thread-count={threads},{policy}", "-o", "app")
+                run("./app")
+                hashes.add(hashlib.sha256(Path("app").read_bytes()).digest())
+        self.assertEqual(len(hashes), 1)
+
+    def test_local_initial_exec_tls(self):
+        # A repeated -4 addend would read the preceding TLS word instead.
+        compile_source("tls.S", """
+.text
+.globl read_key
+read_key:
+    mov key@GOTTPOFF(%rip), %rax
+    mov %fs:(%rax), %eax
+    ret
+.section .tdata,"awT",@progbits
+.balign 16
+.long 99
+key: .long 42
+.section .note.GNU-stack,"",@progbits
+""")
+        compile_source("main.c", "int read_key(void); int main(void){return read_key()!=42;}")
+        for mode in ("-pie", "-no-pie"):
+            run(CC, "--ld-path=" + FLD, mode, "tls.o", "main.o", "-o", "app")
+            run("./app")
+
+    def test_reused_output_section_gaps(self):
+        # Force alignment gaps on both sides of several parallel write ranges.
+        compile_source("parts.S", "".join(
+            f'.section .rodata.part{i},"a",@progbits\n.p2align 6\n.byte {i + 1}\n'
+            for i in range(129)))
+        run(FLD, "-shared", "--no-reuse-output", "--thread-count=1",
+            "parts.o", "-o", "output.so")
+        path = Path("output.so")
+        ref = path.read_bytes()
+        data = elf_section(path, ".rodata")
+        self.assertEqual(data[::64], bytes(range(1, 130)))
+        start = ref.index(data)
+        for threads in (8, 1):
+            with path.open("r+b") as f:
+                f.seek(start)
+                f.write(b"\xa5" * len(data))
+            inode = path.stat().st_ino
+            run(FLD, "-shared", "--reuse-output", f"--thread-count={threads}",
+                "parts.o", "-o", str(path))
+            self.assertEqual(path.stat().st_ino, inode)
+            self.assertEqual(path.read_bytes(), ref)
+
     def test_streamed_relocation_boundaries(self):
         # Unsorted relocations spanning 256 KiB and 1 MiB tile boundaries.
         compile_source("tiles.S", """
@@ -174,7 +252,7 @@ _start: ret
         for threads, policy in ((1, "--no-fused-output"), (8, "--stream-threshold-mb=2"),
                                 (4, "--no-reuse-output"), (8, "--no-direct-debug-strings"),
                                 (0, "--no-pipeline-debug-strings"), (0, "--no-simd-debug-strings"),
-                                (0, "--pipeline-debug-strings")):
+                                (0, "--pipeline-debug-strings"), (0, "--no-verify-debug-strings")):
             args = [f"--thread-count={threads}"] if threads else []
             stats = run(FLD, "-shared", *objs, *args, policy,
                         "--perf", "--build-id=fast", "-o", "out")
@@ -225,6 +303,121 @@ _start: ret
             self.assertTrue(pool.startswith(b"extra-two\0", second))
             digests.add(hashlib.sha256(Path("out").read_bytes()).digest())
         self.assertEqual(len(digests), 1)
+
+    def test_debug_string_copy_lengths(self):
+        # Include every length around the fixed-size copies and their tails.
+        expected = set()
+        objs = []
+        for i in range(12):
+            names = [f"{i}-{n}-".encode().ljust(n - 1, b"x") for n in range(127, 515)]
+            expected.update(names)
+            Path("strings").write_bytes(b"\0".join(names) + b"\0")
+            compile_source(f"p{i}.S", '.section .debug_str,"MS",@progbits,1\n.incbin "strings"\n')
+            objs.append(f"p{i}.o")
+        outputs = set()
+        for opt in ("--direct-debug-strings", "--no-direct-debug-strings"):
+            run(FLD, "-shared", *objs, opt, "--thread-count=8", "--build-id=fast", "-o", "out")
+            data = elf_section("out", ".debug_str")
+            self.assertEqual(len(data), sum(len(s) + 1 for s in expected))
+            self.assertEqual(data[-1], 0)
+            self.assertEqual(set(data[:-1].split(b"\0")), expected)
+            outputs.add(hashlib.sha256(Path("out").read_bytes()).digest())
+        self.assertEqual(len(outputs), 1)
+
+    def test_concurrent_debug_string_publication(self):
+        # Each worker ends after the same insertion. A losing candidate must
+        # never survive as an extra string when the worker has no next input.
+        Path("payload").write_bytes(b"Y" * 32767 + b"\0")
+        objs = []
+        for i in range(8):
+            compile_source(f"duplicate{i}.S", """
+.section .debug_str,"MS",@progbits,1
+.incbin "payload"
+""")
+            objs.append(f"duplicate{i}.o")
+        hashes = set()
+        for n in (1, 2, 4, *([8] * 12)):
+            run(FLD, "-shared", *objs, f"--thread-count={n}", "--build-id=fast", "-o", "out")
+            self.assertEqual(elf_section("out", ".debug_str"), Path("payload").read_bytes())
+            hashes.add(hashlib.sha256(Path("out").read_bytes()).digest())
+        self.assertEqual(len(hashes), 1)
+
+    def test_dense_debug_strings(self):
+        # The sharded and concurrent implementations share a scratch limit.
+        # A table of many empty strings should keep its original layout.
+        for i in range(2):
+            compile_source(f"dense{i}.S", """
+.section .debug_str,"MS",@progbits,1
+.zero 262144
+""")
+        for n in (1, 8):
+            run(FLD, "-shared", "dense0.o", "dense1.o", f"--thread-count={n}", "-o", "out")
+            self.assertEqual(len(elf_section("out", ".debug_str")), 524288)
+
+    def test_allocated_debug_string_references(self):
+        objs = []
+        for i in range(8):
+            compile_source(f"ref{i}.S", f"""
+.section .debug_str,"MS",@progbits,1
+.Lstr: .asciz "same"
+.asciz "unit-{i}"
+.section .rodata,"a",@progbits
+.long .Lstr+5
+.long .Lstr+7
+""")
+            objs.append(f"ref{i}.o")
+        run(FLD, "-shared", *objs, "-o", "out")
+        strings = elf_section("out", ".debug_str")
+        offsets = list(struct.iter_unpack("<II", elf_section("out", ".rodata")))
+        self.assertEqual(len(offsets), len(objs))
+        for i, (start, interior) in enumerate(offsets):
+            self.assertTrue(strings.startswith(f"unit-{i}".encode() + b"\0", start))
+            self.assertEqual(interior, start + 2)
+
+    def test_debug_tombstones(self):
+        # Both translation units emit the same inline functions. Only one
+        # copy survives COMDAT selection, but both contribute debug info.
+        source = """
+__attribute__((noinline)) inline int one(int i) { return i+1; }
+__attribute__((noinline)) inline int two(int i) { return i*3; }
+__attribute__((noinline)) inline int three(int i) { return i*4-1; }
+"""
+        for name in ("left", "right"):
+            compile_source(f"{name}.cc", source + f"""
+extern "C" int {name}(int i) {{ return one(i)+two(i)+three(i); }}
+""", "-O1", "-gdwarf-4", "-ffunction-sections")
+        args = [FLD, "-shared", "left.o", "right.o", "--build-id=fast", "-o", "lib.so"]
+        run(*args)
+        default = Path("lib.so").read_bytes()
+        text = elf_section("lib.so", ".text")
+        run("llvm-dwarfdump", "--verify", "lib.so")
+        self.assertIn(struct.pack("<qq", -2, -2), elf_section("lib.so", ".debug_ranges"))
+        run(*args, "--debug-tombstones", "--no-debug-tombstones")
+        self.assertNotEqual(Path("lib.so").read_bytes(), default)
+        self.assertNotIn(struct.pack("<qq", -2, -2), elf_section("lib.so", ".debug_ranges"))
+        self.assertEqual(elf_section("lib.so", ".text"), text)
+        for opts in (["--no-debug-tombstones", "--debug-tombstones"],
+                     ["--no-mmap-relocs", "--no-simd-relocs"], ["--thread-count=1"]):
+            run(*args, *opts)
+            run("llvm-dwarfdump", "--verify", "lib.so")
+            self.assertEqual(Path("lib.so").read_bytes(), default)
+
+    def test_dwarf5_discarded_address(self):
+        for name in ("left", "right"):
+            compile_source(f"{name}.cc", f"""
+__attribute__((noinline)) inline int shared(int x) {{ return x + 1; }}
+extern "C" int {name}(int x) {{ return shared(x); }}
+""", "-O1", "-gdwarf-5", "-ffunction-sections")
+        args = [FLD, "-shared", "left.o", "right.o", "-o", "lib.so"]
+        for opts in ([], ["--no-merge-debug-strings", "--no-simd-relocs"]):
+            run(*args, *opts)
+            run("llvm-dwarfdump", "--verify", "lib.so")
+            marked = elf_section("lib.so", ".debug_addr")
+            self.assertIn(struct.pack("<q", -1), marked)
+            run(*args, *opts, "--no-debug-tombstones")
+            old = elf_section("lib.so", ".debug_addr")
+            self.assertEqual(len(old), len(marked))
+            self.assertNotIn(struct.pack("<q", -1), old)
 
     def test_relocatable_comdat(self):
         compile_source("main.c", "extern int f(void); int main(void){return f()!=42;}")
@@ -303,13 +496,21 @@ answer: .long 42
                 self.assertLess(Path("out").stat().st_size, len(raw) // 2)
                 run("llvm-objcopy", "--decompress-debug-sections", "out", "unpacked")
                 self.assertEqual(elf_section("unpacked", ".debug_payload"), raw)
+                # With the modern zstd context API, damage to the checksum
+                # itself must also cause the consumer to reject this frame.
+                frame = elf_section("out", ".debug_payload")[24:]
+                if frame[4] & 4:
+                    damaged = bytearray(Path("out").read_bytes())
+                    damaged[damaged.index(frame) + len(frame) - 1] ^= 1
+                    Path("bad").write_bytes(damaged)
+                    run("llvm-objcopy", "--decompress-debug-sections", "bad", "invalid", fail=True)
 
     def test_switches(self):
         compile_source("check.c", "int main(void){return 0;}", "-g")
         flags = ["lazy-dso", "mmap-relocs", "simd-relocs", "early-strip", "archive-prealloc",
                  "reuse-output", "stream-output", "fused-output", "merge-debug-strings",
                  "direct-debug-strings", "simd-debug-strings", "pipeline-debug-strings",
-                 "parallel-compression"]
+                 "parallel-compression", "debug-tombstones", "verify-debug-strings"]
         for prefix in ("", "no-"):
             run(CC, "--ld-path=" + FLD, "check.o", "-Wl,-S,--build-id=fast",
                 *["-Wl,--" + prefix + name for name in flags], "-o", "app")

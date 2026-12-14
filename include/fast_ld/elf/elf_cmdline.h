@@ -108,6 +108,8 @@ struct elf_link_config
 	bool direct_debug_strings{true};
 	bool simd_debug_strings{true};
 	bool pipeline_debug_strings{true};
+	bool debug_tombstones{true};
+	bool verify_debug_strings{true};
 	bool mmap_relocs{true};
 	bool simd_relocs{true};
 	bool fused_output{true};
@@ -1045,6 +1047,8 @@ inline void apply_plugin_opt(::std::string_view opt, elf_link_config &cfg)
 			toggle("--direct-debug-strings", "--no-direct-debug-strings", cfg.direct_debug_strings) ||
 			toggle("--simd-debug-strings", "--no-simd-debug-strings", cfg.simd_debug_strings) ||
 			toggle("--pipeline-debug-strings", "--no-pipeline-debug-strings", cfg.pipeline_debug_strings) ||
+			toggle("--debug-tombstones", "--no-debug-tombstones", cfg.debug_tombstones) ||
+			toggle("--verify-debug-strings", "--no-verify-debug-strings", cfg.verify_debug_strings) ||
 			toggle("--mmap-relocs", "--no-mmap-relocs", cfg.mmap_relocs) ||
 			toggle("--simd-relocs", "--no-simd-relocs", cfg.simd_relocs) ||
 			toggle("--fused-output", "--no-fused-output", cfg.fused_output) ||

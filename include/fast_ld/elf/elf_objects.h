@@ -12,6 +12,7 @@
 #include "../core/hash_buildid.h"
 #include "../core/input_engine.h"
 #include "../core/leb128_zstd_zlib.h"
+#include "../core/output_engine.h"
 #include "../core/simd_reloc.h"
 #include "elf_arch_traits.h"
 #include "elf_cmdline.h"
@@ -82,6 +83,7 @@ struct elf_input_section
 	bool is_comdat_discarded{};
 	bool is_eh_frame{};
 	bool has_string_relocs{};
+	::std::int8_t debug_tombstone{};
 	debug_string_map const *merged_strings{};
 	::std::uint32_t icf_leader_file{0xFFFFFFFFu};
 	::std::uint32_t icf_leader_sec{0xFFFFFFFFu};
@@ -232,6 +234,9 @@ struct elf_object_file
 	::std::uint32_t e_flags{};
 	::std::uint32_t first_global_sym{};
 	::std::uint32_t lazy_total_globals{};
+	::std::uint32_t only_merged_str_sym{};
+	debug_string_map const *only_merged_str_map{};
+	::std::uint8_t const *discarded_debug_symbols{};
 	bool is_lazy{};
 	bool full_parsed{};
 	bool has_gnu_lto_sections{};

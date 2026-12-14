@@ -38,26 +38,27 @@ struct debug_encoder
 	decltype(&::ZSTD_isError) is_error{};
 #endif
 
-	// Keep one standard frame per ELF section. Parallelize within a large
-	// frame only if the runtime codec supports workers. All setup failures
-	// fall back to the single-call encoder.
+	// Request a content checksum even for single-threaded frames. A codec
+	// without worker support can still produce a checksummed serial frame.
 	[[nodiscard]] ::std::size_t encode_zstd(void *dst, ::std::size_t cap, void const *src,
 										  ::std::size_t size, int level, int workers) const noexcept
 	{
 #if defined(ZSTD_VERSION_NUMBER) && ZSTD_VERSION_NUMBER >= 10400
-		if (workers > 0 && create && destroy && set && compress && is_error)
+		if (create && destroy && set && compress && is_error)
 		{
 			if (auto *ctx{create()})
 			{
 				if (!is_error(set(ctx, ZSTD_c_compressionLevel, level)) &&
-					!is_error(set(ctx, ZSTD_c_nbWorkers, workers)))
+					!is_error(set(ctx, ZSTD_c_checksumFlag, 1)))
 				{
+					if (workers > 0)
+					{
+						// The default remains zero if the library lacks threading.
+						(void)set(ctx, ZSTD_c_nbWorkers, workers);
+					}
 					auto const written{compress(ctx, dst, cap, src, size)};
 					destroy(ctx);
-					if (!is_error(written))
-					{
-						return written;
-					}
+					return written;
 				}
 				else
 				{
