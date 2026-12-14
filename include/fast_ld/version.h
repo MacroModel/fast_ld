@@ -47,13 +47,13 @@ struct movable_atomic : ::std::atomic<T>
 
 inline constexpr unsigned major_version{1u};
 inline constexpr unsigned minor_version{2u};
-inline constexpr unsigned patch_version{0u};
+inline constexpr unsigned patch_version{1u};
 
 inline constexpr ::std::string_view version_banner{
-	"fld 1.2.0 (fast_ld 1.2.0; fast_io native parallel linker; compatible with GNU ld)"};
+	"fld 1.2.1 (fast_ld 1.2.1; fast_io native parallel linker; compatible with GNU ld)"};
 
 inline constexpr ::std::string_view lld_compat_version_banner{
-	"LLD 23.0.0 (fast_ld 1.2.0; fast_io native parallel linker; compatible with GNU linkers)"};
+	"LLD 23.0.0 (fast_ld 1.2.1; fast_io native parallel linker; compatible with GNU linkers)"};
 
 /// @brief Tracks whether the current driver invocation was entered via an `lld` persona (`ld.lld`, `lld`, `ld64.lld`, `lld-link`, `wasm-ld`).
 [[nodiscard]] inline bool &driver_is_lld_persona() noexcept

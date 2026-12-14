@@ -392,10 +392,26 @@ cmake --build build -j 32
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFAST_LD_FAST_IO_DIR=/path/to/fast_io_new
 cmake --build build -j 32
 
-# Portable x86_64 release build (no -march=native, static libstdc++/libgcc):
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFAST_LD_NATIVE_ARCH=OFF -DFAST_LD_STATIC_RUNTIME=ON
-cmake --build build -j 32
+# Build and package one Linux x86-64 release with static libstdc++ and libgcc.
+isa=x86_64
+cmake -S . -B "build/$isa" -DCMAKE_BUILD_TYPE=Release -DFAST_LD_NATIVE_ARCH=OFF \
+    -DFAST_LD_STATIC_RUNTIME=ON -DFAST_LD_X86_ISA="$isa"
+cmake --build "build/$isa" -j 8
+tools/package-linux.sh "build/$isa" dist
 ```
+
+#### Linux x86-64 downloads
+
+Choose a [release archive](https://github.com/MacroModel/fast_ld/releases/latest) for the machine running the linker. The archive and extracted directory use the same instruction-set name as `FAST_LD_X86_ISA`. Choose `x86_64` if you are unsure. The official binaries require glibc 2.38 or newer.
+
+| Archive name component | CPU features used by the build |
+|---|---|
+| `x86_64` | Baseline x86-64 including SSE2 |
+| `x86_64_ssse3` | Baseline plus SSE3 and SSSE3 |
+| `x86_64_avx2` | SSSE3, SSE4.1, SSE4.2, POPCNT, AVX and AVX2 |
+| `x86_64_avx512` | The AVX2 requirements plus FMA, F16C, AVX-512F, AVX-512BW and AVX-512VL |
+
+The operating system must also enable the selected vector registers. The AVX2 package is built from the x86-64 baseline with `-mavx2`, so it does not require the full x86-64-v3 feature set. For a build machine without the selected instructions, set `FAST_LD_PACKAGE_RUNNER` to an executable wrapper that runs the package version check under an emulator.
 
 To upgrade `fast_io` explicitly, bump `FAST_LD_FAST_IO_GIT_TAG` in [CMakeLists.txt](CMakeLists.txt) (or pass `-DFAST_LD_FAST_IO_GIT_TAG=<40-hex-commit-sha>`).
 

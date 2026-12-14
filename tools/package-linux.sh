@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package a Release build made with FAST_LD_STATIC_RUNTIME=ON and -march=x86-64[-v3].
+# Package a portable Release build with a named FAST_LD_X86_ISA.
 set -euo pipefail
 if [[ $# != 2 ]]; then
     echo "Usage: $0 BUILD_DIRECTORY OUTPUT_DIRECTORY" >&2
@@ -14,14 +14,18 @@ cache="$build/CMakeCache.txt"
 grep -qx 'CMAKE_BUILD_TYPE:STRING=Release' "$cache"
 grep -qx 'FAST_LD_NATIVE_ARCH:BOOL=OFF' "$cache"
 grep -qx 'FAST_LD_STATIC_RUNTIME:BOOL=ON' "$cache"
-flags=$(sed -n 's/^CMAKE_CXX_FLAGS_RELEASE:STRING=//p' "$cache")
-case " $flags " in
-    *" -march=x86-64 "*) arch=x86_64 ;;
-    *" -march=x86-64-v3 "*) arch=x86_64-v3 ;;
-    *) echo "Missing x86-64 or x86-64-v3 release target" >&2; exit 1 ;;
+arch=$(sed -n 's/^FAST_LD_X86_ISA:STRING=//p' "$cache")
+case "$arch" in
+    x86_64|x86_64_ssse3|x86_64_avx2|x86_64_avx512) ;;
+    *) echo "Configure the build with an explicit FAST_LD_X86_ISA before packaging" >&2; exit 1 ;;
 esac
 version=$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' "$cache")
-[[ -n "$version" && $("$build/fld" --version) == "fld $version "* ]]
+# A build host may need an emulator to run the version probe.
+runner=()
+if [[ -n ${FAST_LD_PACKAGE_RUNNER:-} ]]; then
+    runner=("$FAST_LD_PACKAGE_RUNNER")
+fi
+[[ -n "$version" && $("${runner[@]}" "$build/fld" --version) == "fld $version "* ]]
 name="fast_ld-$version-$arch-linux-gnu"
 stage=$(mktemp -d "$out/.stage.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
