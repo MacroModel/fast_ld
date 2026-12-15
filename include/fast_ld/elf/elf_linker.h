@@ -374,10 +374,8 @@ template <elf_machine_target Target>
 	// Large lazy inputs can introduce additional undefined symbols. For small
 	// archives reserve only part of the definitions and grow on demand.
 	bool const large_archive{lazy_obj_bytes > 8u * 1024u * 1024u};
-	::std::size_t const lazy_reserve{!cfg.archive_prealloc ? 0u :
-		(large_archive ? lazy_obj_globals : lazy_defs / 8u)};
-	::std::size_t const group_reserve{!cfg.archive_prealloc ? 0u :
-		(large_archive ? lazy_defs / 4u : lazy_defs / 32u)};
+	::std::size_t const lazy_reserve{!cfg.archive_prealloc ? 0u : (large_archive ? lazy_obj_globals : lazy_defs / 8u)};
+	::std::size_t const group_reserve{!cfg.archive_prealloc ? 0u : (large_archive ? lazy_defs / 4u : lazy_defs / 32u)};
 	::std::size_t const est_syms{::std::max<::std::size_t>(raw_obj_globals, 64u) + lazy_reserve + 32u};
 	elf_symtab_t symtab{est_syms};
 
@@ -2041,7 +2039,7 @@ template <elf_machine_target Target>
 	// Reuse the relocation walk to find the common one-table-per-object
 	// case. A caller-specified worker limit leaves no extra coordinator.
 	bool const merge_strings{cfg.merge_debug_strings && !merged_script.has_sections_block &&
-		!cfg.strip_debug && !cfg.strip_all};
+							 !cfg.strip_debug && !cfg.strip_all};
 	::fast_ld::core::fld_vec<elf_input_section *> early_strings{};
 	if (merge_strings && cfg.pipeline_debug_strings && !cfg.thread_count &&
 		pool.thread_count() >= 4u && estimated_bytes >= (16u << 20u))
@@ -2374,7 +2372,7 @@ template <elf_machine_target Target>
 		{
 			(void)pool.native_pool();
 			pending_strings = ::std::async(::std::launch::async | ::std::launch::deferred,
-				[&] { return merge_table(early_strings); });
+										   [&] { return merge_table(early_strings); });
 		}
 	}
 
@@ -3465,7 +3463,7 @@ template <elf_machine_target Target>
 			// Multiple string sections in one object or a layout change can
 			// invalidate the prediction. Publish maps only after an exact match.
 			bool const ready{pipelined && d.name == ".debug_str" && early_strings.size() == d.input_secs.size() &&
-				::std::equal(early_strings.begin(), early_strings.end(), d.input_secs.begin())};
+							 ::std::equal(early_strings.begin(), early_strings.end(), d.input_secs.begin())};
 			auto const result{ready ? early : merge_table(d.input_secs)};
 			if (result.size != 0u)
 			{
@@ -4935,7 +4933,7 @@ template <elf_machine_target Target>
 		};
 
 		auto apply_general_reloc = [&](elf_input_section const *isec, elf_object_file const &obj,
-									  normalized_reloc const &nr, ::std::byte *rel_loc, ::std::byte *sec_base_ptr) noexcept {
+									   normalized_reloc const &nr, ::std::byte *rel_loc, ::std::byte *sec_base_ptr) noexcept {
 			reloc_action const act{Traits::classify_reloc(nr.r_type)};
 			if (act == reloc_action::none)
 			{
@@ -4992,72 +4990,72 @@ template <elf_machine_target Target>
 			[[gnu::always_inline]]
 #endif
 			(elf_input_section const *isec, elf_object_file const &obj,
-									  normalized_reloc const &nr, ::std::byte *rel_loc, ::std::byte *sec_base_ptr) noexcept {
-			if (isec->debug_tombstone && nr.r_sym < obj.symbols.size() &&
-				obj.discarded_debug_symbols[nr.r_sym] && Traits::classify_reloc(nr.r_type) == reloc_action::abs_or_dyn)
-			{
-				// Symbol zero contributes zero. Ignore the original addend
-				// so it cannot wrap the marker back into live address space.
-				normalized_reloc const marker{nr.r_offset, nr.r_type, 0u, isec->debug_tombstone};
-				apply_general_reloc(isec, obj, marker, rel_loc, sec_base_ptr);
-				return;
-			}
-			if constexpr (Target == elf_machine_target::x86_64 || Target == elf_machine_target::arm64)
-			{
-				// DW_FORM_strp, DW_FORM_line_strp and DWARF 5 string-offset
-				// tables use absolute 32/64-bit relocations on these targets.
-				constexpr bool x86{Target == elf_machine_target::x86_64};
-				bool const abs32{nr.r_type == (x86 ? 10u : 258u)};
-				bool const abs64{nr.r_type == (x86 ? 1u : 257u)};
-				if (obj.only_merged_str_sym != 0u && (isec->sh_flags & SHF_ALLOC_V) == 0u &&
-					(abs32 || abs64) && nr.r_sym < obj.symbols.size() &&
-					nr.r_offset < isec->sh_size && isec->sh_size - nr.r_offset >= (abs32 ? 4u : 8u))
+			 normalized_reloc const &nr, ::std::byte *rel_loc, ::std::byte *sec_base_ptr) noexcept {
+				if (isec->debug_tombstone && nr.r_sym < obj.symbols.size() &&
+					obj.discarded_debug_symbols[nr.r_sym] && Traits::classify_reloc(nr.r_type) == reloc_action::abs_or_dyn)
 				{
-					::std::uint64_t value{};
-					if (obj.only_merged_str_sym != UINT32_MAX)
-					{
-						if (nr.r_sym == obj.only_merged_str_sym)
-						{
-							value = obj.only_merged_str_map->translate(static_cast<::std::uint64_t>(nr.r_addend));
-						}
-						else if constexpr (x86)
-						{
-							value = obj.x86_64_reloc_lut[nr.r_sym].abs_va + nr.r_addend;
-						}
-						else
-						{
-							value = obj.arm64_reloc_lut[nr.r_sym].abs_va + nr.r_addend;
-						}
-					}
-					else
-					{
-						auto const &sym{obj.symbols[nr.r_sym]};
-						if (sym.merged_string)
-						{
-							value = obj.sections[sym.st_shndx].merged_strings->translate(sym.st_value + nr.r_addend);
-						}
-						else if constexpr (x86)
-						{
-							value = obj.x86_64_reloc_lut[nr.r_sym].abs_va + nr.r_addend;
-						}
-						else
-						{
-							value = obj.arm64_reloc_lut[nr.r_sym].abs_va + nr.r_addend;
-						}
-					}
-					if (abs32)
-					{
-						::fast_ld::core::write_le(rel_loc, static_cast<::std::uint32_t>(value));
-					}
-					else
-					{
-						::fast_ld::core::write_le(rel_loc, value);
-					}
+					// Symbol zero contributes zero. Ignore the original addend
+					// so it cannot wrap the marker back into live address space.
+					normalized_reloc const marker{nr.r_offset, nr.r_type, 0u, isec->debug_tombstone};
+					apply_general_reloc(isec, obj, marker, rel_loc, sec_base_ptr);
 					return;
 				}
-			}
-			apply_general_reloc(isec, obj, nr, rel_loc, sec_base_ptr);
-		};
+				if constexpr (Target == elf_machine_target::x86_64 || Target == elf_machine_target::arm64)
+				{
+					// DW_FORM_strp, DW_FORM_line_strp and DWARF 5 string-offset
+					// tables use absolute 32/64-bit relocations on these targets.
+					constexpr bool x86{Target == elf_machine_target::x86_64};
+					bool const abs32{nr.r_type == (x86 ? 10u : 258u)};
+					bool const abs64{nr.r_type == (x86 ? 1u : 257u)};
+					if (obj.only_merged_str_sym != 0u && (isec->sh_flags & SHF_ALLOC_V) == 0u &&
+						(abs32 || abs64) && nr.r_sym < obj.symbols.size() &&
+						nr.r_offset < isec->sh_size && isec->sh_size - nr.r_offset >= (abs32 ? 4u : 8u))
+					{
+						::std::uint64_t value{};
+						if (obj.only_merged_str_sym != UINT32_MAX)
+						{
+							if (nr.r_sym == obj.only_merged_str_sym)
+							{
+								value = obj.only_merged_str_map->translate(static_cast<::std::uint64_t>(nr.r_addend));
+							}
+							else if constexpr (x86)
+							{
+								value = obj.x86_64_reloc_lut[nr.r_sym].abs_va + nr.r_addend;
+							}
+							else
+							{
+								value = obj.arm64_reloc_lut[nr.r_sym].abs_va + nr.r_addend;
+							}
+						}
+						else
+						{
+							auto const &sym{obj.symbols[nr.r_sym]};
+							if (sym.merged_string)
+							{
+								value = obj.sections[sym.st_shndx].merged_strings->translate(sym.st_value + nr.r_addend);
+							}
+							else if constexpr (x86)
+							{
+								value = obj.x86_64_reloc_lut[nr.r_sym].abs_va + nr.r_addend;
+							}
+							else
+							{
+								value = obj.arm64_reloc_lut[nr.r_sym].abs_va + nr.r_addend;
+							}
+						}
+						if (abs32)
+						{
+							::fast_ld::core::write_le(rel_loc, static_cast<::std::uint32_t>(value));
+						}
+						else
+						{
+							::fast_ld::core::write_le(rel_loc, value);
+						}
+						return;
+					}
+				}
+				apply_general_reloc(isec, obj, nr, rel_loc, sec_base_ptr);
+			};
 
 		// Optional pre-hashed middle-zone Build-ID accumulators for out-of-core streaming (`< 12 MiB` even for `80 GiB`!):
 		struct stream_buildid_buffers
@@ -5109,10 +5107,7 @@ template <elf_machine_target Target>
 			{
 				if (!osec.string_runs.spans.empty())
 				{
-					pool.parallel_for_chunks(static_cast<::std::size_t>(osec.size),
-						[&](::std::size_t begin, ::std::size_t end, ::std::size_t) noexcept {
-							osec.string_runs.write(base + osec.file_offset + begin, begin, end, string_check);
-						}, 256u * 1024u);
+					pool.parallel_for_chunks(static_cast<::std::size_t>(osec.size), [&](::std::size_t begin, ::std::size_t end, ::std::size_t) noexcept { osec.string_runs.write(base + osec.file_offset + begin, begin, end, string_check); }, 256u * 1024u);
 				}
 				else if (osec.synth_data != nullptr)
 				{
@@ -5267,15 +5262,27 @@ template <elf_machine_target Target>
 				}
 				return lut[sym].abs_va + static_cast<::std::uint64_t>(addend);
 			};
-			if constexpr (Target == elf_machine_target::x86_64)
+			if constexpr (Target == elf_machine_target::x86_64 || Target == elf_machine_target::arm64)
 			{
+				constexpr ::std::uint32_t r_abs32{Target == elf_machine_target::x86_64 ? 10u : 258u};
+				constexpr ::std::uint32_t r_abs64{Target == elf_machine_target::x86_64 ? 1u : 257u};
 				::std::uint32_t const str_sym{obj.only_merged_str_sym};
 				auto const *const str_map{obj.only_merged_str_map};
 				auto const *const str_pieces{str_map->pieces};
 				auto const *const str_index{str_map->index};
 				::std::uint32_t const str_limit{str_pieces[str_map->count].input};
-				auto const *const lut{obj.x86_64_reloc_lut.data()};
-				::std::size_t const lut_sz{obj.x86_64_reloc_lut.size()};
+				auto const &lut_span{[&]() -> auto const & {
+					if constexpr (Target == elf_machine_target::x86_64)
+					{
+						return obj.x86_64_reloc_lut;
+					}
+					else
+					{
+						return obj.arm64_reloc_lut;
+					}
+				}()};
+				auto const *const lut{lut_span.data()};
+				::std::size_t const lut_sz{lut_span.size()};
 				::std::size_t const total_n{static_cast<::std::size_t>(int_end - int_beg)};
 
 				// 2-stage 16-wide batched MLP pipeline:
@@ -5333,7 +5340,7 @@ template <elf_machine_target Target>
 						::std::uint32_t const rtype{r.r_type};
 						::std::uint32_t const rsym{r.r_sym};
 						::std::byte *const dst{sub_dst + (r.r_offset - sub_off)};
-						if (rtype == 10u) [[likely]]
+						if (rtype == r_abs32) [[likely]]
 						{
 							::std::uint64_t val;
 							if (rsym == str_sym)
@@ -5364,7 +5371,7 @@ template <elf_machine_target Target>
 							}
 							::fast_ld::core::write_le(dst, static_cast<::std::uint32_t>(val));
 						}
-						else if (rtype == 1u)
+						else if (rtype == r_abs64)
 						{
 							if (rsym != str_sym && rsym < lut_sz) [[likely]]
 							{
@@ -5391,7 +5398,7 @@ template <elf_machine_target Target>
 					::std::uint32_t const rtype{rp->r_type};
 					::std::uint32_t const rsym{rp->r_sym};
 					::std::byte *const dst{sub_dst + (rp->r_offset - sub_off)};
-					if (rtype == 10u) [[likely]]
+					if (rtype == r_abs32) [[likely]]
 					{
 						::std::uint64_t val;
 						if (rsym == str_sym)
@@ -5409,59 +5416,7 @@ template <elf_machine_target Target>
 						}
 						::fast_ld::core::write_le(dst, static_cast<::std::uint32_t>(val));
 					}
-					else if (rtype == 1u)
-					{
-						if (rsym != str_sym && rsym < lut_sz) [[likely]]
-						{
-							::fast_ld::core::write_le(dst, absolute_value(lut, rsym, rp->r_addend));
-						}
-						else
-						{
-							fallback(*rp);
-						}
-					}
-					else
-					{
-						fallback(*rp);
-					}
-				}
-				return;
-			}
-			else if constexpr (Target == elf_machine_target::arm64)
-			{
-				::std::uint32_t const str_sym{obj.only_merged_str_sym};
-				auto const *const str_map{obj.only_merged_str_map};
-				auto const *const lut{obj.arm64_reloc_lut.data()};
-				::std::size_t const lut_sz{obj.arm64_reloc_lut.size()};
-				for (auto const *rp{int_beg}; rp != int_end; ++rp)
-				{
-					if (rp->r_offset > safe_lim) [[unlikely]]
-					{
-						fallback(*rp);
-						continue;
-					}
-					::std::uint32_t const rtype{rp->r_type};
-					::std::uint32_t const rsym{rp->r_sym};
-					::std::byte *const dst{sub_dst + (rp->r_offset - sub_off)};
-					if (rtype == 258u) [[likely]]
-					{
-						::std::uint64_t val;
-						if (rsym == str_sym)
-						{
-							val = str_map->translate(static_cast<::std::uint64_t>(rp->r_addend));
-						}
-						else if (rsym < lut_sz) [[likely]]
-						{
-							val = absolute_value(lut, rsym, rp->r_addend);
-						}
-						else
-						{
-							fallback(*rp);
-							continue;
-						}
-						::fast_ld::core::write_le(dst, static_cast<::std::uint32_t>(val));
-					}
-					else if (rtype == 257u)
+					else if (rtype == r_abs64)
 					{
 						if (rsym != str_sym && rsym < lut_sz) [[likely]]
 						{
@@ -5497,7 +5452,7 @@ template <elf_machine_target Target>
 			}
 			elf_object_file const &obj{objects[isec->file_id]};
 			bool const may_have_str{obj.only_merged_str_sym != 0u &&
-				((isec->sh_flags & SHF_ALLOC_V) == 0u || isec->has_string_relocs)};
+									((isec->sh_flags & SHF_ALLOC_V) == 0u || isec->has_string_relocs)};
 			if (may_have_str || isec->debug_tombstone)
 			{
 				if constexpr (Target == elf_machine_target::x86_64 || Target == elf_machine_target::arm64)
@@ -5542,7 +5497,8 @@ template <elf_machine_target Target>
 						{
 							apply_reloc_at_loc(isec, obj, nr, sec_dst + nr.r_offset, sec_dst);
 						}
-					}, cfg.simd_relocs);
+					},
+					cfg.simd_relocs);
 			}
 			else if constexpr (Target == elf_machine_target::arm64)
 			{
@@ -5560,7 +5516,8 @@ template <elf_machine_target Target>
 						{
 							apply_reloc_at_loc(isec, obj, nr, sec_dst + nr.r_offset, sec_dst);
 						}
-					}, cfg.simd_relocs);
+					},
+					cfg.simd_relocs);
 			}
 			else
 			{
@@ -5786,7 +5743,7 @@ template <elf_machine_target Target>
 					if (it->strings != nullptr)
 					{
 						it->strings->write(win_mid + (copy_fbeg - win_beg),
-							copy_fbeg - sec_fbeg, copy_fend - sec_fbeg, string_check);
+										   copy_fbeg - sec_fbeg, copy_fend - sec_fbeg, string_check);
 						filled_upto = copy_fend;
 						continue;
 					}
@@ -5801,7 +5758,7 @@ template <elf_machine_target Target>
 							if (it->staged_strings)
 							{
 								string_check.check(win_mid + (copy_fbeg - win_beg), it->synth_ptr + (copy_fbeg - sec_fbeg),
-									static_cast<::std::size_t>(copy_fend - copy_fbeg));
+												   static_cast<::std::size_t>(copy_fend - copy_fbeg));
 							}
 							filled_upto = copy_fend;
 						}
@@ -6156,9 +6113,7 @@ template <elf_machine_target Target>
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
-					}
-				},
-										1u);
+					} }, 1u);
 
 				if (use_out_of_core_stream)
 				{
@@ -6947,8 +6902,8 @@ template <elf_machine_target Target>
 		}
 		auto final_size{static_cast<::std::size_t>(total_file_bytes)};
 		if (cfg.debug_compression && !compress_debug_sections<Is64, IsBE>(
-				pool, cfg.debug_compression, cfg.compression_level, cfg.parallel_compression,
-				base, shdrs, shstrtab.bytes(), final_size, diag))
+										 pool, cfg.debug_compression, cfg.compression_level, cfg.parallel_compression,
+										 base, shdrs, shstrtab.bytes(), final_size, diag))
 		{
 			return false;
 		}

@@ -545,6 +545,20 @@ decompress_zstd(::std::byte const *src, ::std::size_t src_len, ::std::byte *dst,
 		{
 			h = ::dlopen("libzstd.dylib", RTLD_LAZY | RTLD_LOCAL);
 		}
+#if defined(__APPLE__)
+		if (h == nullptr)
+		{
+			h = ::dlopen("/opt/homebrew/lib/libzstd.1.dylib", RTLD_LAZY | RTLD_LOCAL);
+		}
+		if (h == nullptr)
+		{
+			h = ::dlopen("/opt/homebrew/lib/libzstd.dylib", RTLD_LAZY | RTLD_LOCAL);
+		}
+		if (h == nullptr)
+		{
+			h = ::dlopen("/usr/local/lib/libzstd.dylib", RTLD_LAZY | RTLD_LOCAL);
+		}
+#endif
 		if (h == nullptr)
 		{
 			return nullptr;

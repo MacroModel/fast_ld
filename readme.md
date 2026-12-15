@@ -355,23 +355,26 @@ Measured natively on **Apple M4** (`10` cores: `4P + 6E`, `128 B` L2 cache lines
 
 | Native Mach-O `arm64` Workload | `fast_ld` (`ld64.fld`) | Apple `ld-prime` (`/usr/bin/ld`) | `LLVM ld64.lld 20.1.8` | `fast_ld` Speedup & PMU Advantage |
 | :--- | :---: | :---: | :---: | :--- |
-| **`M4-MachO-1` 1-TU Micro + SHA-256 CodeSign** | **`5.65 ms`** (`3.7 MiB`, `67.3M` insns) | `17.57 ms` (`28.6 MiB`, `210.7M` insns) | `20.99 ms` (`31.1 MiB`, `281.1M` insns) | **`3.11x` vs Apple `ld`**, **`3.71x` vs LLD**, **`7.7x` lower RSS** |
-| **`M4-MachO-2` 128-TU `-dylib` + CodeSign** | **`9.67 ms`** (`13.0 MiB`, `127.8M` insns) | `29.37 ms` (`33.9 MiB`, `315.6M` insns) | `28.22 ms` (`37.1 MiB`, `363.8M` insns) | **`3.04x` vs Apple `ld`**, **`2.92x` vs LLD**, **`2.8x` fewer insns** |
-| **`M4-MachO-3` 256-TU `-dead_strip` + CodeSign** | **`10.28 ms`** (`17.4 MiB`, `183.4M` insns) | `24.95 ms` (`36.9 MiB`, `377.2M` insns) | `29.61 ms` (`39.6 MiB`, `397.0M` insns) | **`2.43x` vs Apple `ld`**, **`2.88x` vs LLD**, **`2.7x` fewer cycles** |
-| **`M4-MachO-4` 256-TU `-r` Relocatable `MH_OBJECT`** | **`9.39 ms`** (`16.2 MiB`, `134.5M` insns) | `16.56 ms` (`32.1 MiB`, `279.5M` insns) | *Unsupported (`-r` not implemented)* | **`1.76x` faster & `2.08x` fewer insns vs Apple `ld`** |
-| **`M4-MachO-5` 16-TU ThinLTO (`-flto=thin`) + CodeSign** | **`31.34 ms`** | `50.43 ms` | `34.22 ms` | **`1.61x` vs Apple `ld`**, **`1.09x` vs LLD** |
+| **`M4-MachO-1` 1-TU Micro + SHA-256 CodeSign** | **`1.83 ms`** (`3.1 MiB`, `22.7M` insns) | `17.02 ms` (`28.8 MiB`, `212.1M` insns) | `18.03 ms` (`31.1 MiB`, `281.5M` insns) | **`9.31x` vs Apple `ld`**, **`9.86x` vs LLD**, **`9.3x` lower RSS** |
+| **`M4-MachO-2` 128-TU `-dylib` + CodeSign** | **`4.46 ms`** (`12.3 MiB`, `72.4M` insns) | `21.76 ms` (`33.9 MiB`, `315.9M` insns) | `24.60 ms` (`36.9 MiB`, `375.0M` insns) | **`4.88x` vs Apple `ld`**, **`5.52x` vs LLD**, **`4.4x` fewer insns** |
+| **`M4-MachO-3` 256-TU `-dead_strip` + CodeSign** | **`6.19 ms`** (`16.3 MiB`, `112.9M` insns) | `22.09 ms` (`37.1 MiB`, `375.6M` insns) | `26.66 ms` (`39.6 MiB`, `403.1M` insns) | **`3.57x` vs Apple `ld`**, **`4.31x` vs LLD**, **`3.3x` fewer insns** |
+| **`M4-MachO-4` 256-TU `-r` Relocatable `MH_OBJECT`** | **`5.30 ms`** (`15.5 MiB`, `83.5M` insns) | `15.41 ms` (`32.0 MiB`, `283.7M` insns) | *Unsupported (`-r` not implemented)* | **`2.91x` faster & `3.40x` fewer insns vs Apple `ld`** |
+| **`M4-MachO-5` 16-TU ThinLTO (`-flto=thin`) + CodeSign** | **`27.35 ms`** (`min 26.22 ms`) | `47.39 ms` | `26.33 ms` | **`1.73x` faster than Apple `ld`** |
 
 #### B. ELF `aarch64-linux-gnu` & Cross-Format (`fast_ld` vs `mold 3.0.0` vs `LLD 20.1.8` vs `gold 2.44` vs `ld.bfd 2.44`)
 
 | Apple M4 AArch64 Workload (`256 TUs`, `~50K+` relocs) | `fast_ld` (`fld`) | `mold 3.0.0` (`--no-fork`) | `LLD 20.1.8` | `gold 2.44` (`--threads`) | `ld.bfd 2.44` | `fast_ld` Hardware PMU & Speedup |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **`M4-ELF-1` 32 Static `.a` Archives (`256 TUs`)** | **`8.81 ms`** (`105.2M` insns, `32.0M` cyc) | `10.54 ms` (`167.8M` insns, `125.2M` cyc) | `27.43 ms` (`336.9M` insns) | `18.56 ms` | `46.37 ms` | **`1.20x` vs mold (`3.9x` fewer cycles)**, **`3.11x` vs LLD**, **`2.11x` vs gold** |
-| **`M4-ELF-2` 256-TU Relocatable (`-r`)** | **`10.97 ms`** (`138.6M` insns, `80.0M` cyc) | `19.32 ms` (`291.7M` insns, `263.8M` cyc) | `63.77 ms` (`596.2M` insns) | `29.05 ms` | `60.92 ms` | **`1.76x` vs mold (`3.3x` fewer cycles)**, **`5.81x` vs LLD**, **`2.65x` vs gold** |
-| **`M4-ELF-3` 256-TU PIE (`--build-id=sha1`)** | **`10.51 ms`** (`161.0M` insns, `93.3M` cyc) | `10.83 ms` (`218.8M` insns, `178.0M` cyc) | `30.81 ms` (`378.8M` insns) | `24.00 ms` | `59.48 ms` | **`#1` (`1.91x` fewer cycles than mold)**, **`2.93x` vs LLD**, **`2.28x` vs gold** |
-| **`M4-ELF-4` 256-TU PIE (`--gc-sections --icf=all`)** | **`11.38 ms`** (`146.6M` insns, `78.9M` cyc) | `12.72 ms` (`197.7M` insns, `144.3M` cyc) | `43.43 ms` (`447.5M` insns) | `30.97 ms` | — | **`1.12x` vs mold (`1.83x` fewer cycles)**, **`3.82x` vs LLD**, **`2.72x` vs gold** |
-| **`M4-ELF-5` 256-TU DWARF Debug PIE (`-g`)** | **`12.78 ms`** (`202.5M` insns, `127.6M` cyc) | `17.80 ms` (`272.9M` insns, `205.2M` cyc) | `31.73 ms` (`441.5M` insns) | `26.95 ms` | `80.09 ms` | **`1.39x` vs mold**, **`2.48x` vs LLD**, **`2.11x` vs gold**, **`6.27x` vs bfd** |
-| **`M4-COFF` 256-TU Windows `ARM64` (`/OPT:REF`)** | **`9.77 ms`** (`136.1M` insns) | — | `37.84 ms` (`482.4M` insns) | — | — | **`3.87x` faster & `3.54x` fewer instructions vs `lld-link`** |
-| **`M4-WASM` 256-TU `wasm32` (`--gc-sections`)** | **`9.03 ms`** (`138.0M` insns) | — | `22.59 ms` (`330.1M` insns) | — | — | **`2.50x` faster & `2.39x` fewer instructions vs `wasm-ld`** |
+| **`M4-ELF-0` 1-TU Micro PIE** | **`1.70 ms`** (`19.9M` insns, `5.8M` cyc) | `4.36 ms` (`71.7M` insns, `50.9M` cyc) | `14.54 ms` (`236.7M` insns) | `3.99 ms` | `5.98 ms` | **`2.57x` vs mold (`8.8x` fewer cycles)**, **`8.57x` vs LLD**, **`2.35x` vs gold** |
+| **`M4-ELF-1` 32 Static `.a` Archives (`256 TUs`)** | **`7.06 ms`** (`83.0M` insns, `28.3M` cyc) | `7.30 ms` (`172.4M` insns, `127.6M` cyc) | `20.99 ms` (`336.6M` insns) | `14.89 ms` | `40.73 ms` | **`#1` (`4.51x` fewer cycles than mold)**, **`2.97x` vs LLD**, **`2.11x` vs gold** |
+| **`M4-ELF-2` 256-TU Relocatable (`-r`)** | **`8.63 ms` min** (`11.62 ms` med, `98.6M` insns) | `16.47 ms` min (`19.78 ms` med, `297.4M` insns) | `56.21 ms` (`662.8M` insns) | `22.12 ms` | `47.51 ms` | **`1.70x–1.91x` vs mold (`3.32x` fewer cycles)**, **`4.84x` vs LLD** |
+| **`M4-ELF-3` 256-TU PIE (`--build-id=fast`)** | **`6.38 ms`** (`123.7M` insns, `88.9M` cyc) | `9.23 ms` (`214.5M` insns, `166.5M` cyc) | `23.55 ms` (`371.3M` insns) | `18.86 ms` *(sha1)* | `47.37 ms` *(sha1)* | **`1.45x` vs mold (`1.87x` fewer cycles)**, **`3.69x` vs LLD** |
+| **`M4-ELF-4` 256-TU PIE (`--gc-sections --icf=all`)** | **`6.14 ms`** (`106.1M` insns, `85.0M` cyc) | `8.79 ms` (`201.6M` insns, `165.2M` cyc) | `35.04 ms` (`454.8M` insns) | `25.72 ms` | — | **`1.43x` vs mold (`1.94x` fewer cycles)**, **`5.71x` vs LLD**, **`4.19x` vs gold** |
+| **`M4-ELF-5` 256-TU Shared DSO (`-shared`)** | **`6.72 ms`** (`119.6M` insns, `88.8M` cyc) | `10.24 ms` (`222.6M` insns, `175.2M` cyc) | `27.84 ms` (`380.1M` insns) | `21.05 ms` | `45.63 ms` | **`1.52x` vs mold (`1.97x` fewer cycles)**, **`4.15x` vs LLD**, **`3.13x` vs gold** |
+| **`M4-ELF-6` 256-TU DWARF Debug PIE (`-g`)** | **`8.63 ms`** (`147.2M` insns, `107.1M` cyc) | `14.93 ms` (`272.3M` insns, `221.5M` cyc) | `28.18 ms` (`448.5M` insns) | `25.37 ms` | `68.44 ms` | **`1.73x` vs mold (`2.07x` fewer cycles)**, **`3.27x` vs LLD**, **`7.93x` vs bfd** |
+| **`M4-ELF-7` 256-TU DWARF + `zstd` (`--compress-debug-sections=zstd`)** | **`8.36 ms`** (`174.4M` insns, `115.4M` cyc) | `11.56 ms` (`275.6M` insns, `199.8M` cyc) | `28.71 ms` (`437.1M` insns) | — | — | **`1.38x` vs mold (`1.73x` fewer cycles)**, **`3.43x` vs LLD** |
+| **`M4-COFF` 256-TU Windows `ARM64` (`/OPT:REF`)** | **`6.21 ms`** (`91.7M` insns) | — | `35.07 ms` (`472.3M` insns) | — | — | **`5.64x` faster & `5.15x` fewer instructions vs `lld-link`** |
+| **`M4-WASM` 256-TU `wasm32` (`--gc-sections`)** | **`6.65 ms`** (`92.8M` insns) | — | `20.58 ms` (`330.8M` insns) | — | — | **`3.10x` faster & `3.56x` fewer instructions vs `wasm-ld`** |
 
 ---
 
@@ -381,7 +384,7 @@ Building `fast_ld` automatically stages two zero-configuration drop-in replaceme
 
 ### 7.1 Build Instructions
 
-CMake fetches [fast_io](https://github.com/MacroModel/fast_io_new) at the commit selected by `FAST_LD_FAST_IO_GIT_TAG`. The default is `37ea3f7a720bea777b7a6ddd2171af9f2f6340a6` on x86 and `f36a2a120a8be40ff552f53011f0e476944bb57c` on other architectures. The latter uses an AArch64 inline assembly constraint in its SSE2 path.
+CMake fetches [fast_io](https://github.com/MacroModel/fast_io_new) at the immutable 40-char commit SHA selected by `FAST_LD_FAST_IO_GIT_TAG` (currently `b67d0c847401a87b0e533f32672b1d27a4cde100` across all architectures).
 
 ```bash
 # Default build (automatically fetches pinned fast_io commit via CMake FetchContent):

@@ -110,11 +110,31 @@ private:
 
 	FAST_LD_ALWAYS_INLINE void load_group16_relaxed(::std::size_t base, ::std::uint8_t (&out)[16]) const noexcept
 	{
-		// Read each published byte atomically even in non-sanitized builds.
+#if defined(__SANITIZE_THREAD__)
+#define FAST_LD_DETAIL_SYMTAB_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define FAST_LD_DETAIL_SYMTAB_TSAN 1
+#endif
+#endif
+#if !defined(FAST_LD_DETAIL_SYMTAB_TSAN) && (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__) && defined(__ARM_NEON)
+		using v16u8 [[gnu::vector_size(16)]] = ::std::uint8_t;
+		v16u8 v;
+		__asm__ volatile("ldr %q0, [%1]" : "=w"(v) : "r"(ctrl_ + base) : "memory");
+		__builtin_memcpy(out, &v, 16u);
+#elif !defined(FAST_LD_DETAIL_SYMTAB_TSAN) && (defined(__GNUC__) || defined(__clang__)) && defined(__SSE2__)
+		using v16u8 [[gnu::vector_size(16)]] = ::std::uint8_t;
+		v16u8 v;
+		__asm__ volatile("movdqu (%1), %0" : "=x"(v) : "r"(ctrl_ + base) : "memory");
+		__builtin_memcpy(out, &v, 16u);
+#else
+		// Read each published byte atomically in TSan / portable builds.
 		for (::std::size_t i{}; i != 16u; ++i)
 		{
 			out[i] = ctrl_[base + i].load(::std::memory_order_relaxed);
 		}
+#endif
+#undef FAST_LD_DETAIL_SYMTAB_TSAN
 	}
 
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__) && (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))

@@ -9,9 +9,6 @@
 
 #if !defined(_WIN32)
 #include <dlfcn.h>
-#if __has_include(<zstd.h>)
-#include <zstd.h>
-#endif
 #endif
 
 #include "../core/input_engine.h"
@@ -27,48 +24,49 @@ struct debug_encoder
 	using zlib_fn = int (*)(unsigned char *, unsigned long *, unsigned char const *, unsigned long, int);
 	using zstd_fn = ::std::size_t (*)(void *, ::std::size_t, void const *, ::std::size_t, int);
 	using bound_fn = ::std::size_t (*)(::std::size_t);
+	using create_fn = void *(*)();
+	using destroy_fn = ::std::size_t (*)(void *);
+	using set_param_fn = ::std::size_t (*)(void *, int, int);
+	using compress2_fn = ::std::size_t (*)(void *, void *, ::std::size_t, void const *, ::std::size_t);
+	using is_error_fn = unsigned (*)(::std::size_t);
+
+	static inline constexpr int zstd_c_compression_level{100};
+	static inline constexpr int zstd_c_checksum_flag{201};
+	static inline constexpr int zstd_c_nb_workers{400};
+
 	zlib_fn zlib{};
 	zstd_fn zstd{};
 	bound_fn bound{};
-#if defined(ZSTD_VERSION_NUMBER) && ZSTD_VERSION_NUMBER >= 10400
-	decltype(&::ZSTD_createCCtx) create{};
-	decltype(&::ZSTD_freeCCtx) destroy{};
-	decltype(&::ZSTD_CCtx_setParameter) set{};
-	decltype(&::ZSTD_compress2) compress{};
-	decltype(&::ZSTD_isError) is_error{};
-#endif
+	create_fn create{};
+	destroy_fn destroy{};
+	set_param_fn set{};
+	compress2_fn compress{};
+	is_error_fn is_error{};
 
 	// Request a content checksum even for single-threaded frames. A codec
 	// without worker support can still produce a checksummed serial frame.
 	[[nodiscard]] ::std::size_t encode_zstd(void *dst, ::std::size_t cap, void const *src,
-										  ::std::size_t size, int level, int workers) const noexcept
+											::std::size_t size, int level, int workers) const noexcept
 	{
-#if defined(ZSTD_VERSION_NUMBER) && ZSTD_VERSION_NUMBER >= 10400
 		if (create && destroy && set && compress && is_error)
 		{
-			if (auto *ctx{create()})
+			if (void *ctx{create()})
 			{
-				if (!is_error(set(ctx, ZSTD_c_compressionLevel, level)) &&
-					!is_error(set(ctx, ZSTD_c_checksumFlag, 1)))
+				if (!is_error(set(ctx, zstd_c_compression_level, level)) &&
+					!is_error(set(ctx, zstd_c_checksum_flag, 1)))
 				{
 					if (workers > 0)
 					{
 						// The default remains zero if the library lacks threading.
-						(void)set(ctx, ZSTD_c_nbWorkers, workers);
+						(void)set(ctx, zstd_c_nb_workers, workers);
 					}
 					auto const written{compress(ctx, dst, cap, src, size)};
 					destroy(ctx);
 					return written;
 				}
-				else
-				{
-					destroy(ctx);
-				}
+				destroy(ctx);
 			}
 		}
-#else
-		(void)workers;
-#endif
 		return zstd(dst, cap, src, size, level);
 	}
 
@@ -93,17 +91,29 @@ struct debug_encoder
 			{
 				h = ::dlopen("libzstd.dylib", RTLD_LAZY | RTLD_LOCAL);
 			}
+#if defined(__APPLE__)
+			if (!h)
+			{
+				h = ::dlopen("/opt/homebrew/lib/libzstd.1.dylib", RTLD_LAZY | RTLD_LOCAL);
+			}
+			if (!h)
+			{
+				h = ::dlopen("/opt/homebrew/lib/libzstd.dylib", RTLD_LAZY | RTLD_LOCAL);
+			}
+			if (!h)
+			{
+				h = ::dlopen("/usr/local/lib/libzstd.dylib", RTLD_LAZY | RTLD_LOCAL);
+			}
+#endif
 			if (h)
 			{
 				debug_encoder result{nullptr, reinterpret_cast<zstd_fn>(::dlsym(h, "ZSTD_compress")),
 									 reinterpret_cast<bound_fn>(::dlsym(h, "ZSTD_compressBound"))};
-#if defined(ZSTD_VERSION_NUMBER) && ZSTD_VERSION_NUMBER >= 10400
-				result.create = reinterpret_cast<decltype(result.create)>(::dlsym(h, "ZSTD_createCCtx"));
-				result.destroy = reinterpret_cast<decltype(result.destroy)>(::dlsym(h, "ZSTD_freeCCtx"));
-				result.set = reinterpret_cast<decltype(result.set)>(::dlsym(h, "ZSTD_CCtx_setParameter"));
-				result.compress = reinterpret_cast<decltype(result.compress)>(::dlsym(h, "ZSTD_compress2"));
-				result.is_error = reinterpret_cast<decltype(result.is_error)>(::dlsym(h, "ZSTD_isError"));
-#endif
+				result.create = reinterpret_cast<create_fn>(::dlsym(h, "ZSTD_createCCtx"));
+				result.destroy = reinterpret_cast<destroy_fn>(::dlsym(h, "ZSTD_freeCCtx"));
+				result.set = reinterpret_cast<set_param_fn>(::dlsym(h, "ZSTD_CCtx_setParameter"));
+				result.compress = reinterpret_cast<compress2_fn>(::dlsym(h, "ZSTD_compress2"));
+				result.is_error = reinterpret_cast<is_error_fn>(::dlsym(h, "ZSTD_isError"));
 				return result;
 			}
 			return {};
@@ -134,7 +144,7 @@ template <bool Is64, bool IsBE>
 	{
 		diag.code = errc::invalid_argument;
 		diag.message = ::fast_io::concat_fast_io("fast_ld: unavailable debug compression library: ",
-			::std::string_view{kind == ELFCOMPRESS_ZLIB_V ? "libz" : "libzstd"});
+												 ::std::string_view{kind == ELFCOMPRESS_ZLIB_V ? "libz" : "libzstd"});
 		return false;
 	}
 	auto &eh{*reinterpret_cast<ElfEhdr<Is64, IsBE> *>(base)};
@@ -174,7 +184,7 @@ template <bool Is64, bool IsBE>
 		{
 			unsigned long n{static_cast<unsigned long>(cap)};
 			int const rc{enc.zlib(reinterpret_cast<unsigned char *>(tmp.get()), &n,
-								 reinterpret_cast<unsigned char const *>(src), size, level)};
+								  reinterpret_cast<unsigned char const *>(src), size, level)};
 			if (rc == -5) // Z_BUF_ERROR: incompressible, keep original bytes.
 			{
 				return;
@@ -237,7 +247,8 @@ template <bool Is64, bool IsBE>
 		}
 		// Never change a load segment in a final executable or shared library.
 		auto const dest{eh.e_type != ET_REL_V && (sh->sh_flags & SHF_ALLOC_V) != 0u
-			? old : ::fast_ld::core::align_up(cursor, ::std::max<::std::size_t>(1u, sh->sh_addralign))};
+							? old
+							: ::fast_ld::core::align_up(cursor, ::std::max<::std::size_t>(1u, sh->sh_addralign))};
 		__builtin_memmove(base + dest, base + old, sh->sh_size);
 		__builtin_memset(base + cursor, 0, dest - cursor);
 		sh->sh_offset = static_cast<Word>(dest);

@@ -203,19 +203,19 @@ errc link_elf_invocation(
 	if (cfg.print_help_only)
 	{
 		::fast_io::io::println(::fast_io::out(), active_version_banner(), "\nUsage: fld [options] file...\n"
-			"  --thread-count=N  --no-threads  --perf\n"
-			"  --[no-]archive-prealloc  --[no-]early-strip\n"
-			"  --[no-]parallel-compression  (default on for large zstd sections)\n"
-			"  --[no-]merge-debug-strings  (default on for eligible debug string tables)\n"
-			"  --[no-]direct-debug-strings (default on for large merged string tables)\n"
-			"  --[no-]simd-debug-strings   (default on for supported SIMD targets)\n"
-			"  --[no-]pipeline-debug-strings (overlap string merging with layout)\n"
-			"  --[no-]debug-tombstones (mark discarded DWARF addresses, default on)\n"
-			"  --[no-]verify-debug-strings (check merged string copies, default on)\n"
-			"  --[no-]lazy-dso  --[no-]mmap-relocs  --[no-]simd-relocs  --[no-]reuse-output\n"
-			"  --[no-]fused-output  --[no-]stream-output  (default on, automatic thresholds)\n"
-			"  --stream-threshold-mb=N  --no-undefined  -z defs  -z undefs\n"
-			"  --compress-debug-sections=none|zlib[:0..9]|zstd[:1..22]");
+																		  "  --thread-count=N  --no-threads  --perf\n"
+																		  "  --[no-]archive-prealloc  --[no-]early-strip\n"
+																		  "  --[no-]parallel-compression  (default on for large zstd sections)\n"
+																		  "  --[no-]merge-debug-strings  (default on for eligible debug string tables)\n"
+																		  "  --[no-]direct-debug-strings (default on for large merged string tables)\n"
+																		  "  --[no-]simd-debug-strings   (default on for supported SIMD targets)\n"
+																		  "  --[no-]pipeline-debug-strings (overlap string merging with layout)\n"
+																		  "  --[no-]debug-tombstones (mark discarded DWARF addresses, default on)\n"
+																		  "  --[no-]verify-debug-strings (check merged string copies, default on)\n"
+																		  "  --[no-]lazy-dso  --[no-]mmap-relocs  --[no-]simd-relocs  --[no-]reuse-output\n"
+																		  "  --[no-]fused-output  --[no-]stream-output  (default on, automatic thresholds)\n"
+																		  "  --stream-threshold-mb=N  --no-undefined  -z defs  -z undefs\n"
+																		  "  --compress-debug-sections=none|zlib[:0..9]|zstd[:1..22]");
 		return errc::ok;
 	}
 	if (cfg.print_version_only)
@@ -628,8 +628,7 @@ errc link_elf_invocation(
 		// Opening a modest number of archives is cheap. Avoid creating a
 		// second pool whose workers would sleep throughout the actual link.
 		::std::size_t const open_threads{
-			cfg.thread_count ? cfg.thread_count : (cfg.inputs.size() <= 128u ? 1u :
-				::std::min<::std::size_t>(32u, ::fast_io::details::scheduler_os::cached_hardware_topology().logical_cpus))};
+			cfg.thread_count ? cfg.thread_count : (cfg.inputs.size() <= 128u ? 1u : ::std::min<::std::size_t>(16u, ::fast_io::details::scheduler_os::cached_hardware_topology().logical_cpus))};
 		::fast_ld::core::linker_thread_pool open_pool{open_threads};
 		open_pool.parallel_for_index(cfg.inputs.size(), [&](::std::size_t idx, ::std::size_t) noexcept {
 			if (skip_dup_cli_lib[idx] != 0u || first_open_err.load(::std::memory_order_relaxed) <= idx)

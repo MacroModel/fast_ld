@@ -723,7 +723,7 @@ void write_adhoc_codesign_parallel(
 
 	__builtin_memcpy(cd + ident_off, ident.data(), ident.size());
 
-	// Hash all 4 KiB pages in parallel using `fast_io::sha256_context` (hardware SHA-NI / ARMv8-SHA2)!
+	// Hash 4 KiB pages in parallel using `fast_io::sha256_context` (hardware SHA-NI / ARMv8-SHA2) with 32 KiB grain!
 	::std::byte *hashes_dst{cd + hash_off};
 	pool.parallel_for_index(num_pages, [&](::std::size_t pi, ::std::size_t) noexcept {
 		::std::size_t const beg{pi * 4096u};
@@ -731,8 +731,7 @@ void write_adhoc_codesign_parallel(
 		::fast_io::sha256_context sha{};
 		sha.update(file_base + beg, file_base + end);
 		sha.do_final();
-		sha.digest_to_byte_ptr(hashes_dst + pi * 32u);
-	});
+		sha.digest_to_byte_ptr(hashes_dst + pi * 32u); }, 8u);
 }
 
 } // namespace
@@ -880,6 +879,11 @@ errc link_macho_invocation(
 		if (a == "-dead_strip")
 		{
 			cfg.dead_strip = true;
+			continue;
+		}
+		if (a == "-export_dynamic")
+		{
+			cfg.export_dynamic = true;
 			continue;
 		}
 		if (a == "-adhoc_codesign")
@@ -3040,6 +3044,8 @@ errc link_macho_invocation(
 	fld_vec<macho_sym_slot_t *> symtab_extdefs{};
 	fld_vec<macho_sym_slot_t *> symtab_undefs{};
 
+	bool const export_all_globals{
+		cfg.output_kind != macho_output_kind::mh_execute || cfg.export_dynamic};
 	symtab.for_each_occupied([&](macho_sym_slot_t &s) {
 		auto const &pl{s.payload};
 		if (pl.origin == macho_sym_tier::strong_obj || pl.origin == macho_sym_tier::weak_or_common)
@@ -3052,7 +3058,8 @@ errc link_macho_invocation(
 			if (!is_pext)
 			{
 				symtab_extdefs.push_back(__builtin_addressof(s));
-				if (pl.final_va >= text_base_va)
+				if (pl.final_va >= text_base_va &&
+					(export_all_globals || pl.origin == macho_sym_tier::weak_or_common || s.name() == "__mh_execute_header"))
 				{
 					exported_trie_syms.push_back({s.name(), pl.final_va - text_base_va});
 				}

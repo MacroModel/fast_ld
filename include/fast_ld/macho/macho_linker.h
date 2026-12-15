@@ -272,6 +272,7 @@ struct macho_link_config
 	::std::string_view syslibroot{};
 
 	bool dead_strip{};
+	bool export_dynamic{};
 	bool adhoc_codesign{true};
 	bool no_system_dylib{};
 	bool allow_undefined_dynamic_lookup{};

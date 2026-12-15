@@ -7,6 +7,9 @@
 #include <cstdint>
 #include <memory>
 #include <type_traits>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include "elf_objects.h"
 
@@ -105,6 +108,31 @@ namespace linker_impl
 			}
 		}
 		return eq32(a + len - 32u, b + len - 32u);
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__) && (defined(__GNUC__) || defined(__clang__))
+		auto eq32 = [](::std::byte const *x, ::std::byte const *y) noexcept -> bool {
+			auto const *px{reinterpret_cast<::std::uint8_t const *>(x)};
+			auto const *py{reinterpret_cast<::std::uint8_t const *>(y)};
+			uint8x16_t const d0{veorq_u8(vld1q_u8(px), vld1q_u8(py))};
+			uint8x16_t const d1{veorq_u8(vld1q_u8(px + 16u), vld1q_u8(py + 16u))};
+			return vmaxvq_u32(vreinterpretq_u32_u8(vorrq_u8(d0, d1))) == 0u;
+		};
+		if (!eq32(a, b))
+		{
+			return false;
+		}
+		if (len <= 64u)
+		{
+			return eq32(a + len - 32u, b + len - 32u);
+		}
+		::std::uint32_t off{32u};
+		for (; len - off > 32u; off += 32u)
+		{
+			if (!eq32(a + off, b + off))
+			{
+				return false;
+			}
+		}
+		return eq32(a + len - 32u, b + len - 32u);
 #elif (defined(__SSE2__) || defined(__aarch64__)) && (defined(__GNUC__) || defined(__clang__))
 		::std::uint32_t off{};
 		for (; len - off > 16u; off += 16u)
@@ -177,7 +205,7 @@ namespace linker_impl
 FAST_LD_ALWAYS_INLINE inline void debug_memcpy_fast(
 	::std::byte *dst, ::std::byte const *src, ::std::size_t n) noexcept
 {
-#if defined(__AVX2__) && (defined(__GNUC__) || defined(__clang__))
+#if (defined(__AVX2__) || (defined(__aarch64__) && defined(__ARM_NEON))) && (defined(__GNUC__) || defined(__clang__))
 	// Keep medium-sized strings inline. End the last copy exactly at n,
 	// overlapping only bytes already written by this call.
 	if (n > 128u && n <= 512u)
@@ -311,7 +339,7 @@ struct debug_string_runs
 		// Clip only the two boundary runs. All interior runs lie in this tile.
 		auto const *last{spans.end()};
 		auto const *p{::std::lower_bound(spans.begin(), last, begin,
-			[](run const &r, ::std::size_t off) noexcept { return r.end <= off; })};
+										 [](run const &r, ::std::size_t off) noexcept { return r.end <= off; })};
 		if (p != last && p->begin < begin)
 		{
 			auto const hi{::std::min<::std::size_t>(p->end, end)};
@@ -372,6 +400,20 @@ inline constexpr bool has_debug_string_simd{false};
 		return static_cast<::std::uint32_t>(__builtin_ia32_pmovmskb256(reinterpret_cast<block>(v == block{})));
 	};
 	return mask(p) | (static_cast<::std::uint64_t>(mask(p + 32)) << 32u);
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__) && (defined(__GNUC__) || defined(__clang__))
+	auto const *s{reinterpret_cast<::std::uint8_t const *>(p)};
+	uint8x16_t const w{
+		1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
+		1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u};
+	uint8x16_t const m0{vandq_u8(vceqzq_u8(vld1q_u8(s)), w)};
+	uint8x16_t const m1{vandq_u8(vceqzq_u8(vld1q_u8(s + 16u)), w)};
+	uint8x16_t const m2{vandq_u8(vceqzq_u8(vld1q_u8(s + 32u)), w)};
+	uint8x16_t const m3{vandq_u8(vceqzq_u8(vld1q_u8(s + 48u)), w)};
+	uint8x16_t const p01{vpaddq_u8(m0, m1)};
+	uint8x16_t const p23{vpaddq_u8(m2, m3)};
+	uint8x16_t const q{vpaddq_u8(p01, p23)};
+	uint8x16_t const r{vpaddq_u8(q, q)};
+	return vgetq_lane_u64(vreinterpretq_u64_u8(r), 0);
 #else
 	auto const *s{reinterpret_cast<::std::uint8_t const *>(p)};
 	::std::uint64_t bits{};
@@ -407,7 +449,7 @@ struct debug_string_record
 inline constexpr ::std::size_t debug_piece_budget(::std::uint64_t total) noexcept
 {
 	return static_cast<::std::size_t>((total * 2u + 1048576u) /
-		sizeof(debug_string_record));
+									  sizeof(debug_string_record));
 }
 
 // Deterministic sharded fallback for small pools (< 256 KiB) or pathological
@@ -717,7 +759,7 @@ inline constexpr ::std::size_t debug_piece_budget(::std::uint64_t total) noexcep
 	struct unique_entry
 	{
 		::std::byte const *str;
-		alignas(atomic_word::required_alignment) ::std::uint64_t first_key;
+		alignas(atomic_word::required_alignment)::std::uint64_t first_key;
 		::std::uint32_t length;
 		::std::uint32_t hash32;
 	};
